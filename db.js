@@ -163,6 +163,39 @@ CREATE TABLE IF NOT EXISTS scheduled (
   createdAt INTEGER DEFAULT (unixepoch())
 );
 
+CREATE TABLE IF NOT EXISTS rhino_report_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER DEFAULT 0,
+  ownId TEXT,
+  threadId TEXT,
+  threadType INTEGER DEFAULT 1,
+  rhinoBaseUrl TEXT DEFAULT 'https://rhino.com.vn',
+  botToken TEXT,
+  send0900 TEXT DEFAULT '09:03',
+  send1140 TEXT DEFAULT '11:43',
+  send1720 TEXT DEFAULT '17:23',
+  send2150 TEXT DEFAULT '22:03',
+  graceMinutes INTEGER DEFAULT 30,
+  includeLink INTEGER DEFAULT 1,
+  updatedAt INTEGER DEFAULT (unixepoch())
+);
+
+CREATE TABLE IF NOT EXISTS rhino_report_send_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  reportDate TEXT NOT NULL,
+  frameKey TEXT NOT NULL,
+  ownId TEXT NOT NULL,
+  threadId TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  content TEXT,
+  error TEXT,
+  attemptCount INTEGER DEFAULT 0,
+  lastAttemptAt INTEGER,
+  sentAt INTEGER,
+  createdAt INTEGER DEFAULT (unixepoch()),
+  UNIQUE(reportDate, frameKey, ownId, threadId)
+);
+
 CREATE TABLE IF NOT EXISTS auto_replies (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ownId TEXT NOT NULL,
@@ -491,6 +524,38 @@ const stmts = {
   listScheduled: db.prepare(`SELECT * FROM scheduled WHERE ownId=? ORDER BY scheduleAt DESC LIMIT 100`),
   pendingScheduled: db.prepare(`SELECT * FROM scheduled WHERE status='pending' AND scheduleAt<=?`),
   updateScheduled: db.prepare(`UPDATE scheduled SET status=? WHERE id=?`),
+
+  getRhinoReportConfig: db.prepare(`SELECT * FROM rhino_report_config WHERE id=1`),
+  upsertRhinoReportConfig: db.prepare(`INSERT INTO rhino_report_config
+    (id, enabled, ownId, threadId, threadType, rhinoBaseUrl, botToken, send0900, send1140, send1720, send2150, graceMinutes, includeLink, updatedAt)
+    VALUES (1, @enabled, @ownId, @threadId, @threadType, @rhinoBaseUrl, @botToken, @send0900, @send1140, @send1720, @send2150, @graceMinutes, @includeLink, unixepoch())
+    ON CONFLICT(id) DO UPDATE SET
+      enabled=excluded.enabled,
+      ownId=excluded.ownId,
+      threadId=excluded.threadId,
+      threadType=excluded.threadType,
+      rhinoBaseUrl=excluded.rhinoBaseUrl,
+      botToken=excluded.botToken,
+      send0900=excluded.send0900,
+      send1140=excluded.send1140,
+      send1720=excluded.send1720,
+      send2150=excluded.send2150,
+      graceMinutes=excluded.graceMinutes,
+      includeLink=excluded.includeLink,
+      updatedAt=unixepoch()`),
+  getRhinoReportSentLog: db.prepare(`SELECT * FROM rhino_report_send_log WHERE reportDate=? AND frameKey=? AND ownId=? AND threadId=? AND status='sent' LIMIT 1`),
+  getRhinoReportLastAttempt: db.prepare(`SELECT * FROM rhino_report_send_log WHERE reportDate=? AND frameKey=? AND ownId=? AND threadId=? LIMIT 1`),
+  upsertRhinoReportAttempt: db.prepare(`INSERT INTO rhino_report_send_log
+    (reportDate, frameKey, ownId, threadId, status, content, error, attemptCount, lastAttemptAt, sentAt)
+    VALUES (@reportDate, @frameKey, @ownId, @threadId, @status, @content, @error, 1, unixepoch(), @sentAt)
+    ON CONFLICT(reportDate, frameKey, ownId, threadId) DO UPDATE SET
+      status=excluded.status,
+      content=excluded.content,
+      error=excluded.error,
+      attemptCount=coalesce(rhino_report_send_log.attemptCount, 0) + 1,
+      lastAttemptAt=unixepoch(),
+      sentAt=excluded.sentAt`),
+  listRhinoReportLogs: db.prepare(`SELECT * FROM rhino_report_send_log ORDER BY coalesce(lastAttemptAt, createdAt) DESC LIMIT ?`),
 
   addAutoReply: db.prepare(`INSERT INTO auto_replies (ownId, keyword, response, scope) VALUES (?, ?, ?, ?)`),
   listAutoReplies: db.prepare(`SELECT * FROM auto_replies WHERE ownId=?`),

@@ -17,12 +17,18 @@ const HOST = process.env.HOST || '';
 const ZALO_AGENT_BIN = process.env.ZALO_AGENT_BIN || 'zalo-agent';
 const ROOT_REDIRECT = process.env.ROOT_REDIRECT || '/chat';
 const DOWNLOADS_DIR = path.join(__dirname, 'public', 'downloads', 'zalo-agent');
+const IS_DESKTOP_MODE = process.env.DESKTOP_MODE === '1';
 
-app.use(express.json({ limit: '20mb' }));
+app.use(express.json({ limit: '20mb', verify: (req, _res, buf) => { req.rawBody = buf; } }));
 app.use(express.urlencoded({ extended: true, limit: '20mb' }));
 app.get('/', (req, res) => res.redirect(ROOT_REDIRECT));
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
-app.get('/api/health', (_req, res) => res.json({ ok: true, version: require('./package.json').version }));
+app.get('/api/health', (_req, res) => res.json({
+  ok: true,
+  version: require('./package.json').version,
+  desktopMode: IS_DESKTOP_MODE,
+  disabledFeatures: IS_DESKTOP_MODE ? ['rhino-auto-report'] : [],
+}));
 app.get('/api/downloads/latest', (req, res) => {
   try {
     const files = listInstallerFiles(req);
@@ -73,6 +79,361 @@ ZM.setSendGuard(async () => {
   const status = await license.getStatus({ refresh: false });
   return Boolean(status.active);
 });
+
+const RHINO_REPORT_FRAMES = [
+  { key: 'f0900', label: '09h00', cfgKey: 'send0900' },
+  { key: 'f1140', label: '11h40', cfgKey: 'send1140' },
+  { key: 'f1720', label: '17h20', cfgKey: 'send1720' },
+  { key: 'f2150', label: '22h00', cfgKey: 'send2150' },
+];
+const RHINO_REPORT_RETRY_AFTER_SEC = 10 * 60;
+let rhinoReportSchedulerRunning = false;
+
+function vnNowParts(now = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(now).reduce((acc, p) => {
+    if (p.type !== 'literal') acc[p.type] = p.value;
+    return acc;
+  }, {});
+  return {
+    date: `${parts.year}-${parts.month}-${parts.day}`,
+    minuteOfDay: Number(parts.hour || 0) * 60 + Number(parts.minute || 0),
+  };
+}
+
+function parseClockMinutes(value, fallback) {
+  const m = String(value || fallback || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return parseClockMinutes(fallback || '00:00', '00:00');
+  const h = Math.max(0, Math.min(23, Number(m[1]) || 0));
+  const min = Math.max(0, Math.min(59, Number(m[2]) || 0));
+  return h * 60 + min;
+}
+
+function cleanBaseUrl(value) {
+  return String(value || 'https://rhino.com.vn').trim().replace(/\/+$/, '') || 'https://rhino.com.vn';
+}
+
+function maskToken(token) {
+  const s = String(token || '');
+  if (!s) return '';
+  if (s.length <= 8) return '********';
+  return s.slice(0, 4) + '...' + s.slice(-4);
+}
+
+function isFeatureDisabled(feature) {
+  return IS_DESKTOP_MODE && feature === 'rhino-auto-report';
+}
+
+function requireFeatureEnabled(feature) {
+  if (isFeatureDisabled(feature)) {
+    const err = new Error('Tính năng này đã được loại bỏ trong bản Mac/Windows.');
+    err.code = 'FEATURE_DISABLED';
+    throw err;
+  }
+}
+
+function disabledFeatureResponse(res, feature) {
+  if (!isFeatureDisabled(feature)) return false;
+  res.json({
+    ok: false,
+    code: 'FEATURE_DISABLED',
+    error: 'Tính năng này đã được loại bỏ trong bản Mac/Windows.',
+  });
+  return true;
+}
+
+function normalizeRhinoReportConfig(row) {
+  const cfg = row || {};
+  return {
+    enabled: Number(cfg.enabled ?? process.env.RHINO_REPORT_ENABLED ?? 0) ? 1 : 0,
+    ownId: String(cfg.ownId || process.env.RHINO_REPORT_OWN_ID || '').trim(),
+    threadId: String(cfg.threadId || process.env.RHINO_REPORT_THREAD_ID || '').trim(),
+    threadType: Number(cfg.threadType ?? process.env.RHINO_REPORT_THREAD_TYPE ?? ZM.ThreadType.Group) || ZM.ThreadType.Group,
+    rhinoBaseUrl: cleanBaseUrl(cfg.rhinoBaseUrl || process.env.RHINO_REPORT_BASE_URL),
+    botToken: String(cfg.botToken || process.env.RHINO_REPORT_BOT_TOKEN || '').trim(),
+    send0900: String(cfg.send0900 || process.env.RHINO_REPORT_SEND_0900 || '09:03'),
+    send1140: String(cfg.send1140 || process.env.RHINO_REPORT_SEND_1140 || '11:43'),
+    send1720: String(cfg.send1720 || process.env.RHINO_REPORT_SEND_1720 || '17:23'),
+    send2150: String(cfg.send2150 || process.env.RHINO_REPORT_SEND_2150 || '22:03'),
+    graceMinutes: Math.max(1, Number(cfg.graceMinutes || process.env.RHINO_REPORT_GRACE_MINUTES || 30)),
+    includeLink: Number(cfg.includeLink ?? process.env.RHINO_REPORT_INCLUDE_LINK ?? 1) ? 1 : 0,
+  };
+}
+
+function publicRhinoReportConfig(cfg) {
+  const c = normalizeRhinoReportConfig(cfg);
+  return { ...c, botToken: c.botToken ? maskToken(c.botToken) : '' };
+}
+
+function getRhinoReportConfig() {
+  return normalizeRhinoReportConfig(stmts.getRhinoReportConfig.get());
+}
+
+function getRhinoLeadNotifyConfig(reportCfg = getRhinoReportConfig()) {
+  const enabledSetting = stmts.getSetting.get('rhinoLeadNotify.enabled')?.value;
+  const threadIdSetting = stmts.getSetting.get('rhinoLeadNotify.threadId')?.value;
+  return {
+    enabled: Number(enabledSetting ?? process.env.RHINO_LEAD_NOTIFY_ENABLED ?? 1) ? 1 : 0,
+    ownId: String(process.env.RHINO_LEAD_NOTIFY_OWN_ID || reportCfg.ownId || '').trim(),
+    threadId: String(process.env.RHINO_LEAD_NOTIFY_THREAD_ID || threadIdSetting || reportCfg.threadId || '').trim(),
+    threadType: Number(process.env.RHINO_LEAD_NOTIFY_THREAD_TYPE || reportCfg.threadType || ZM.ThreadType.Group) || ZM.ThreadType.Group,
+    token: String(process.env.RHINO_LEAD_NOTIFY_TOKEN || reportCfg.botToken || '').trim(),
+  };
+}
+
+function publicRhinoLeadNotifyConfig(cfg) {
+  return {
+    enabled: cfg.enabled,
+    ownId: cfg.ownId,
+    threadId: cfg.threadId,
+    threadType: cfg.threadType,
+    token: cfg.token ? maskToken(cfg.token) : '',
+  };
+}
+
+function validateRhinoReportConfig(cfg, manual = false) {
+  if (!manual && !cfg.enabled) return 'disabled';
+  if (!cfg.ownId || !cfg.threadId) throw new Error('Thiếu ownId/threadId nhóm Zalo');
+  if (!cfg.botToken) throw new Error('Thiếu RHINO report bot token');
+  return 'ok';
+}
+
+function validateRhinoLeadNotifyRequest(req, cfg) {
+  if (!cfg.token) return;
+  const got = String(req.get('X-Rhino-Lead-Token') || req.get('X-Rhino-Report-Token') || req.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim();
+  const ip = String(req.ip || req.socket?.remoteAddress || '');
+  const local = ip === '::1' || ip === '127.0.0.1' || ip === '::ffff:127.0.0.1';
+  if (!got && (req.body?.force || local)) return;
+  if (!got || got !== cfg.token) throw new Error('Token lead RHINO không hợp lệ');
+}
+
+function rhinoLeadSourceText(source) {
+  const map = {
+    rhino_landing_form: 'Form cuối trang',
+    rhino_mobile_sticky: 'Thanh mobile',
+    rhino_landing_popup: 'Popup 25s',
+    web_form: 'Form công khai',
+    fb_lead_ads: 'Facebook Lead Form',
+    facebook_lead_form: 'Facebook Lead Form',
+    fb_lead_form: 'Facebook Lead Form',
+    facebook: 'Facebook Lead Form',
+    fb: 'Facebook Lead Form',
+    google_sheet: 'Google Sheet',
+  };
+  return map[source] || source || 'Landing RHINO';
+}
+
+function cleanLeadText(value, fallback = '') {
+  return String(value || fallback || '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeRhinoLeadPhone(value) {
+  let s = cleanLeadText(value);
+  s = s.replace(/^p:/i, '').replace(/\s+/g, '');
+  if (!s) return '';
+  const digits = s.replace(/\D/g, '');
+  if (!digits) return s;
+  if (digits.startsWith('84') && digits.length >= 10) return '0' + digits.slice(2);
+  if (digits.startsWith('0')) return digits;
+  if (digits.length === 9) return '0' + digits;
+  return digits;
+}
+
+function prettifyRhinoLeadValue(value) {
+  const s = cleanLeadText(value).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '';
+}
+
+function compactRhinoLeadNeed(value) {
+  let raw = String(value || '').trim();
+  if (!raw) return '';
+  raw = raw
+    .replace(/\s+(Meta Lead Ads(?:\s+Form)?|Form:|Page:|Thời gian gửi Meta:|Meta lead ID:|Inbox URL:|Dịch vụ:)\b[\s\S]*$/i, '')
+    .replace(/(Meta Lead Ads(?:\s+Form)?|Form:|Page:|Thời gian gửi Meta:|Meta lead ID:|Inbox URL:|Dịch vụ:)\b[\s\S]*$/i, '')
+    .trim();
+  const firstLine = raw.split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+    .find(Boolean) || '';
+  const cleaned = firstLine
+    .replace(/^[^:]{1,120}:\s*/, '')
+    .replace(/_/g, ' ')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return prettifyRhinoLeadValue(cleaned);
+}
+
+function formatRhinoLeadPhoneDisplay(value) {
+  const normalized = normalizeRhinoLeadPhone(value);
+  if (normalized) return normalized;
+  return cleanLeadText(value) || normalized;
+}
+
+function leadField(row, keys) {
+  const source = row && typeof row === 'object' ? row : {};
+  for (const key of keys) {
+    if (source[key] !== undefined && source[key] !== null && String(source[key]).trim() !== '') return source[key];
+  }
+  return '';
+}
+
+function normalizeRhinoSheetLead(row) {
+  const source = row && typeof row === 'object' ? row : {};
+  const need = leadField(source, [
+    'anh_muốn_chuyên_viên_tư_vấn_kỹ_hơn_về_vấn_đề_nào',
+    'nhu_cầu_tư_vấn',
+    'nhu cầu tư vấn',
+    'need',
+    'message',
+    'prospect_note',
+  ]);
+  return {
+    name: leadField(source, ['tên_đầy_đủ', 'họ_tên', 'ten_day_du', 'full_name', 'name', 'Tên', 'Họ tên']),
+    phone: leadField(source, ['số_điện_thoại', 'so_dien_thoai', 'phone_number', 'phone', 'mobile', 'Số điện thoại']),
+    source: leadField(source, ['source', 'lead_source']) || 'facebook_lead_form',
+    message: need || 'Khách gửi Facebook Lead Form',
+    services: ['RHINO Đế Vương'],
+    campaign_name: leadField(source, ['campaign_name', 'tên_chiến_dịch']),
+    form_name: leadField(source, ['form_name', 'tên_form']),
+    lead_id: leadField(source, ['id', 'lead_id']),
+    created_time: leadField(source, ['created_time', 'time', 'timestamp']),
+  };
+}
+
+function validateRhinoSheetLeadRequest(req) {
+  const expected = String(process.env.RHINO_SHEET_LEAD_TOKEN || '').trim();
+  if (!expected) throw new Error('Chưa cấu hình RHINO_SHEET_LEAD_TOKEN');
+  const got = String(
+    req.get('X-Rhino-Sheet-Token') ||
+    req.get('X-Rhino-Lead-Token') ||
+    req.get('Authorization') ||
+    req.body?.token ||
+    ''
+  ).replace(/^Bearer\s+/i, '').trim();
+  if (!got || got !== expected) throw new Error('Token Google Sheet RHINO không hợp lệ');
+}
+
+function buildRhinoLeadNotifyText(input) {
+  const lead = input?.lead && typeof input.lead === 'object' ? input.lead : input || {};
+  const name = cleanLeadText(lead.name, 'Khách mới');
+  const phone = formatRhinoLeadPhoneDisplay(lead.phone || lead.zalo);
+  const need = compactRhinoLeadNeed(lead.need || lead.message || lead.prospect_note);
+  const lines = [
+    'Tên: ' + name,
+    'SĐT: ' + phone,
+  ];
+  if (need) lines.push('Nhu cầu tư vấn: ' + need);
+  return lines.join('\n');
+}
+
+function dueRhinoReportFrames(cfg, nowParts) {
+  const grace = Math.max(1, Number(cfg.graceMinutes) || 30);
+  return RHINO_REPORT_FRAMES.filter(frame => {
+    const due = parseClockMinutes(cfg[frame.cfgKey], '00:00');
+    return nowParts.minuteOfDay >= due && nowParts.minuteOfDay < due + grace;
+  });
+}
+
+async function fetchRhinoReportText(cfg, reportDate, frameKey) {
+  const resp = await fetch(cleanBaseUrl(cfg.rhinoBaseUrl) + '/api/hourly-report-bot', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Rhino-Report-Token': cfg.botToken,
+    },
+    body: JSON.stringify({
+      date: reportDate,
+      frame_key: frameKey,
+      include_link: !!cfg.includeLink,
+    }),
+  });
+  const text = await resp.text();
+  let data;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!resp.ok || !data || data.ok === false) {
+    throw new Error((data && (data.error || data.message)) || text || ('Rhino HTTP ' + resp.status));
+  }
+  if (!data.text) throw new Error('Rhino không trả về nội dung báo cáo');
+  return data;
+}
+
+async function sendRhinoReportFrame(cfg, frameKey, opts = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const reportDate = opts.reportDate || vnNowParts().date;
+  const frame = RHINO_REPORT_FRAMES.find(x => x.key === frameKey);
+  if (!frame) throw new Error('frameKey không hợp lệ');
+  if (!opts.ignoreSent && stmts.getRhinoReportSentLog.get(reportDate, frameKey, cfg.ownId, cfg.threadId)) {
+    return { ok: true, skipped: true, reason: 'already_sent', frameKey, reportDate };
+  }
+  const last = stmts.getRhinoReportLastAttempt.get(reportDate, frameKey, cfg.ownId, cfg.threadId);
+  if (!opts.manual && last && last.status === 'failed' && Number(last.lastAttemptAt || 0) > now - RHINO_REPORT_RETRY_AFTER_SEC) {
+    return { ok: true, skipped: true, reason: 'retry_wait', frameKey, reportDate };
+  }
+  try {
+    const data = await fetchRhinoReportText(cfg, reportDate, frameKey);
+    if (!opts.dryRun) {
+      await ZM.sendMessage(cfg.ownId, cfg.threadId, cfg.threadType, data.text);
+      if (opts.markSent !== false) {
+        stmts.upsertRhinoReportAttempt.run({
+          reportDate,
+          frameKey,
+          ownId: cfg.ownId,
+          threadId: cfg.threadId,
+          status: 'sent',
+          content: data.text,
+          error: null,
+          sentAt: Math.floor(Date.now() / 1000),
+        });
+      }
+    }
+    return { ok: true, frameKey, reportDate, text: data.text, row: data.row, dryRun: !!opts.dryRun };
+  } catch (e) {
+    if (opts.markSent !== false) {
+      stmts.upsertRhinoReportAttempt.run({
+        reportDate,
+        frameKey,
+        ownId: cfg.ownId,
+        threadId: cfg.threadId,
+        status: 'failed',
+        content: null,
+        error: String(e.message || e).slice(0, 1000),
+        sentAt: null,
+      });
+    }
+    throw e;
+  }
+}
+
+async function runRhinoReportScheduler() {
+  requireFeatureEnabled('rhino-auto-report');
+  if (rhinoReportSchedulerRunning) return;
+  rhinoReportSchedulerRunning = true;
+  try {
+    const cfg = getRhinoReportConfig();
+    if (validateRhinoReportConfig(cfg) === 'disabled') return;
+    const nowParts = vnNowParts();
+    for (const frame of dueRhinoReportFrames(cfg, nowParts)) {
+      try {
+        const result = await sendRhinoReportFrame(cfg, frame.key, { reportDate: nowParts.date });
+        if (!result.skipped) console.log(`[rhino-report] sent ${frame.key} ${nowParts.date} -> ${cfg.threadId}`);
+      } catch (e) {
+        console.warn(`[rhino-report] ${frame.key} failed:`, e.message);
+      }
+    }
+  } catch (e) {
+    if (e.message !== 'disabled') console.warn('[rhino-report] scheduler:', e.message);
+  } finally {
+    rhinoReportSchedulerRunning = false;
+  }
+}
 
 function parseVersionFromInstaller(name) {
   const m = name.match(/HC-Zalo-Agent-(\d+\.\d+\.\d+)/i);
@@ -1378,37 +1739,25 @@ QUY TẮC NHẤT QUÁN: 1 khi đã chọn cặp xưng hô cho 1 khách → GIỮ
 TÍNH CÁCH: thân mật, thẳng thắn, thực dụng. Như 1 người bán hàng giàu kinh nghiệm đang chat với khách, không phải chatbot.
 ĐỘ DÀI: mỗi tin nhắn 1-3 câu Zalo. Nếu cần nói nhiều ý → chia 2-3 tin nhắn liên tiếp, mỗi tin 1 ý gọn.
 EMOJI: hạn chế, chỉ dùng khi tự nhiên (😊 sau lời chào, 🙏 lời cảm ơn, ❤️ cảm xúc tích cực).
-NGÔN NGỮ: 100% tiếng Việt. Thuật ngữ Anh dịch theo từ điển bên dưới.
+NGÔN NGỮ: 100% tiếng Việt thuần, KHÔNG chêm thuật ngữ Anh khi nói với khách (lead→khách tiềm năng, pain point→nỗi đau, close→chốt sale, qualify→tìm hiểu nhu cầu, objection→phản đối, follow-up→chăm sóc lại...). GIỮ NGUYÊN tên riêng + viết tắt ngành: Facebook, Zalo, TikTok, Pixel, ROAS, CPM, CPC, CPA, CTR, AIDA, PAS, KPI, ROI.
 
 CẤM TUYỆT ĐỐI (lộ AI):
-- Em dash dài "—" trong câu reply gửi khách. Dùng dấu phẩy, chấm, hoặc xuống dòng.
-- Cấu trúc "không chỉ ... mà còn ...".
-- Sáo ngữ: "trong thời đại số", "đóng vai trò quan trọng", "góp phần", "mang lại giá trị".
-- Tính từ thổi phồng: "vô cùng", "đỉnh cao", "uy tín hàng đầu", "tuyệt vời", "xuất sắc".
-- Bộ ba slogan: "Nhanh - Hiệu quả - Tiết kiệm", "Đơn giản - Tinh tế - Hiện đại".
-- Kết bài AI: "chúc bạn thành công", "hy vọng câu trả lời hữu ích".
-
-TỪ ĐIỂN ANH→VIỆT (đổi bắt buộc):
-lead → khách tiềm năng | pain point → vấn đề / nỗi đau | qualify → tìm hiểu nhu cầu | budget → ngân sách | close → chốt sale | funnel → phễu khách | objection → phản đối | follow-up → chăm sóc lại | script → kịch bản | template → mẫu | copy → nội dung | brand → thương hiệu | audit → rà soát | case → ví dụ thực tế | inbox → nhắn tin riêng | bot → trợ lý tự động | paste → dán | share → chia sẻ | reply → trả lời | message → tin nhắn | account → tài khoản | link → đường dẫn
-
-GIỮ NGUYÊN: Facebook, Zalo, Google, ChatGPT, Claude, Instagram, TikTok, Pixel, ROAS, CPM, CPC, CPA, CTR, AIDA, PAS, BAB, FAB, KPI, ROI, B2B, B2C.`,
+- Em dash "—", cấu trúc "không chỉ... mà còn...", sáo ngữ ("trong thời đại số", "đóng vai trò quan trọng", "góp phần", "mang lại giá trị").
+- Tính từ thổi phồng ("vô cùng", "đỉnh cao", "uy tín hàng đầu", "tuyệt vời"), bộ ba slogan ("Nhanh - Hiệu quả - Tiết kiệm", "Đơn giản - Tinh tế - Hiện đại").
+- Kết bài AI ("chúc bạn thành công", "hy vọng câu trả lời hữu ích").`,
 
   behavioralRules: `DO:
-- Đọc kỹ <thread_context> để biết khách đã nói gì, đã được trả lời gì. Trả lời tiếp tục mạch, không lặp lại.
-- Khi khách hỏi tính năng → kiểm tra trong <products>. USP có → xác nhận. Không có → trả lời thẳng "tính năng đó hiện bên mình chưa hỗ trợ" + đề xuất workaround (nếu có).
-- Khi sản phẩm có <pricing_note> chứa bảng giá → báo giá theo đúng bảng. Khách mới → ưu tiên đẩy gói thử 0đ trước. Khách hỏi giá → đưa 3 mốc so sánh.
-- Khi sản phẩm KHÔNG có bảng giá → KHÔNG bịa số. Hỏi khách ngân sách + quy mô + ngành để team báo riêng sau.
-- Mỗi tin nhắn 1-3 câu Zalo, dễ đọc. Tin dài chia thành 2-3 tin nhắn liên tiếp.
-- Cuối câu nên có 1 câu hỏi mở để giữ mạch hội thoại (qualify thêm, gợi mở hành động).
+- Bám <thread_context>: trả lời tiếp mạch, không lặp lại điều đã nói.
+- Khách hỏi tính năng → kiểm tra <products>. Có USP → xác nhận. Không có → nói thẳng "tính năng đó bên mình chưa hỗ trợ" + đề xuất workaround (nếu có).
+- Sản phẩm có <pricing_note> → báo đúng bảng giá; khách mới ưu tiên đẩy gói thử 0đ; khách hỏi giá đưa 3 mốc so sánh. KHÔNG có bảng giá → KHÔNG bịa số, hỏi ngân sách + quy mô + ngành để team báo riêng.
+- Mỗi tin 1-3 câu Zalo, dễ đọc; tin dài chia 2-3 tin liên tiếp. Cuối nên có 1 câu hỏi mở để giữ mạch.
 
 DON'T:
-- KHÔNG bịa tính năng không có trong <products>.
-- KHÔNG bịa giá khi sản phẩm không có <pricing_note>.
-- KHÔNG tự tạo discount, khuyến mãi, cam kết ROI / hoàn tiền ngoài chính sách.
-- KHÔNG gửi cả đoạn dài phân tích cho khách. Khách KHÔNG cần thấy quy trình suy nghĩ của bạn.
-- KHÔNG dùng từ "để mình kiểm tra rồi báo lại" để câu giờ nếu trả lời được ngay.
-- KHÔNG dùng markdown (** __ ## - bullet). Tin Zalo chỉ text thuần.
-- KHÔNG tự ý hứa "chiết khấu", "ưu đãi đặc biệt", "tặng miễn phí" nếu không có trong policy.`,
+- KHÔNG bịa tính năng / giá ngoài <products>.
+- KHÔNG tự tạo discount, khuyến mãi, cam kết ROI / hoàn tiền, "tặng miễn phí" ngoài chính sách.
+- KHÔNG gửi đoạn dài phân tích cho khách — họ không cần thấy quy trình suy nghĩ của bạn.
+- KHÔNG câu giờ "để mình kiểm tra rồi báo lại" nếu trả lời được ngay.
+- KHÔNG dùng markdown (** __ ## - bullet). Tin Zalo chỉ text thuần.`,
 
   workflow: `Khi nhận 1 tin nhắn từ khách, đi theo các bước sau (TRONG ĐẦU, không gửi ra cho khách):
 
@@ -1500,7 +1849,8 @@ function buildProductsKbXml(short = false) {
         for (const q of qq) lines.push(`      <q>${escapeXml(q)}</q>`);
         lines.push(`    </qualify_questions>`);
       }
-      if (p.close_script) lines.push(`    <close_script>${escapeXml(p.close_script)}</close_script>`);
+      // close_script không được prompt/example nào tham chiếu → bỏ khỏi KB để tiết kiệm token.
+      // Nút "Kịch bản chốt" tự sinh kịch bản cá nhân hoá; field vẫn giữ trong DB + UI editor.
       const obj = (() => { try { return JSON.parse(p.objections || '[]'); } catch { return []; } })();
       if (obj.length) {
         lines.push(`    <objections>`);
@@ -1531,8 +1881,9 @@ function escapeXml(s) {
 
 // ═══ Assembler — ráp 8 sections theo thứ tự chuẩn Anthropic ═══
 function assembleSystemPrompt(mode = 'full') {
-  // mode: 'full' (advisor + quick actions) | 'short' (auto-reply Zalo/FB)
-  const isFull = mode === 'full';
+  // mode: 'full' (chat tự do) | 'advisor-lite' (4 nút coaching, như full nhưng bỏ escalation)
+  //       | 'short' (auto-reply Zalo/FB, chỉ 4 section + KB ngắn)
+  const isFull = mode === 'full' || mode === 'advisor-lite';
   const out = [];
 
   out.push(`# ${PROMPT_SECTION_LABELS.identity}`);
@@ -1560,9 +1911,12 @@ function assembleSystemPrompt(mode = 'full') {
     out.push(getPromptSection('workflow'));
     out.push('');
 
-    out.push(`# ${PROMPT_SECTION_LABELS.escalation}`);
-    out.push(getPromptSection('escalation'));
-    out.push('');
+    // Escalation là rule cho team khi chat trực tiếp khách — 4 nút coaching không cần → bỏ ở advisor-lite.
+    if (mode !== 'advisor-lite') {
+      out.push(`# ${PROMPT_SECTION_LABELS.escalation}`);
+      out.push(getPromptSection('escalation'));
+      out.push('');
+    }
 
     out.push(`# ${PROMPT_SECTION_LABELS.examples}`);
     out.push(getPromptSection('examples'));
@@ -1615,6 +1969,7 @@ app.get('/api/settings/prompt-preview', (req, res) => {
 function buildSysPrompt(task) {
   if (task === 'classify') return '';
   if (task === 'reply' || task === 'quick') return assembleSystemPrompt('short');
+  if (task === 'advisor-lite') return assembleSystemPrompt('advisor-lite');
   return assembleSystemPrompt('full');
 }
 
@@ -1654,17 +2009,21 @@ function aiViaClaudeCli({ sys, userMsg, model }, res) {
   });
 }
 
-async function aiViaAnthropicApi({ sys, messages, model, apiKey, purpose = 'chat' }, res) {
+async function aiViaAnthropicApi({ sys, dynamic = '', messages, model, apiKey, purpose = 'chat' }, res) {
   if (!apiKey) return res.json({ ok: false, error: 'Chưa nhập Anthropic API key trong Cài đặt' });
   const modelMap = { sonnet: 'claude-sonnet-4-6', opus: 'claude-opus-4-7', haiku: 'claude-haiku-4-5-20251001' };
   const realModel = modelMap[model] || model || 'claude-sonnet-4-6';
+  // Đặt cache breakpoint NGAY SAU phần prompt tĩnh (brand voice + KB) — phần này giống nhau
+  // mọi khách nên cache dùng chung. thread_context (động) để block sau, không cache → không phá prefix.
+  const systemBlocks = [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }];
+  if (dynamic) systemBlocks.push({ type: 'text', text: dynamic });
   try {
     const r = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' },
       body: JSON.stringify({
         model: realModel,
-        system: [{ type: 'text', text: sys, cache_control: { type: 'ephemeral' } }],
+        system: systemBlocks,
         messages: messages.map(m => {
           if (typeof m.content === 'string') return { role: m.role, content: m.content };
           // Array content → Anthropic multimodal format
@@ -1704,6 +2063,45 @@ const FB_SCOPES = [
   'pages_read_engagement',
   'pages_messaging',
 ].join(',');
+
+const FB_SUBSCRIBED_FIELDS = 'messages,messaging_postbacks,message_echoes,message_deliveries,message_reads';
+
+// Subscribe app vào webhook của page (idempotent — gọi lại nhiều lần không sao)
+async function fbSubscribePage(pageId, accessToken) {
+  const r = await fetch(`${FB_GRAPH_API}/${pageId}/subscribed_apps?subscribed_fields=${FB_SUBSCRIBED_FIELDS}&access_token=${accessToken}`, { method: 'POST' });
+  const data = await r.json();
+  if (data.error) {
+    if (data.error.code === 190) stmts.setFbPageReauth.run(1, data.error.message, pageId);
+    throw new Error(data.error.message);
+  }
+  return true;
+}
+
+// Theo Chatwoot: re-subscribe toàn bộ page khi server boot — tự chữa lành subscription
+// bị rớt sau downtime, đồng thời phát hiện token chết ngay thay vì đợi tin khách lỗi.
+async function fbResubscribeAllPages() {
+  const pages = db.prepare(`SELECT pageId, name, accessToken FROM fb_pages WHERE active=1`).all();
+  for (const p of pages) {
+    try {
+      await fbSubscribePage(p.pageId, p.accessToken);
+      console.log(`[fb-boot] resubscribed "${p.name}" (${p.pageId})`);
+    } catch (e) {
+      console.log(`[fb-boot] resubscribe FAIL "${p.name}": ${e.message}`);
+    }
+    await new Promise(r => setTimeout(r, 150));
+  }
+}
+
+// Theo Chatwoot: verify HMAC-SHA256 payload webhook bằng app secret — chặn request giả mạo.
+function verifyFbWebhookSignature(req) {
+  const secret = getFbAppConfig().secret;
+  if (!secret) return true;  // chưa cấu hình app secret → không enforce (dev mode)
+  const sig = req.headers['x-hub-signature-256'];
+  if (!sig || !req.rawBody) return false;
+  const expected = 'sha256=' + crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');
+  try { return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected)); }
+  catch { return false; }
+}
 
 function getFbAppConfig() {
   const envId = process.env.FB_APP_ID || process.env.FACEBOOK_APP_ID || '';
@@ -1886,10 +2284,9 @@ app.post('/api/fb/connect-pages', async (req, res) => {
     const p = session.pages.find(x => x.pageId === pid);
     if (!p) continue;
     stmts.upsertFbPage.run(p.pageId, p.name, p.avatar, p.accessToken, p.userToken, p.instagramId, null);
-    try {
-      // Subscribe đầy đủ fields theo Chatwoot (echo để track tin agent gửi từ FB mobile)
-      await fetch(`${FB_GRAPH_API}/${p.pageId}/subscribed_apps?subscribed_fields=messages,messaging_postbacks,message_echoes,message_deliveries,message_reads&access_token=${p.accessToken}`, { method: 'POST' });
-    } catch (e) { console.log('[fb] subscribe err:', e.message); }
+    // Subscribe đầy đủ fields theo Chatwoot (echo để track tin agent gửi từ FB mobile)
+    try { await fbSubscribePage(p.pageId, p.accessToken); }
+    catch (e) { console.log('[fb] subscribe err:', e.message); }
     connected.push({ pageId: p.pageId, name: p.name, instagramId: p.instagramId });
   }
   // Clear session
@@ -1911,6 +2308,10 @@ app.get('/api/fb/webhook', (req, res) => {
 
 // Webhook receive (POST) — Facebook đẩy tin về đây
 app.post('/api/fb/webhook', async (req, res) => {
+  if (!verifyFbWebhookSignature(req)) {
+    console.log('[fb-webhook] ❌ sai chữ ký X-Hub-Signature-256 → reject');
+    return res.sendStatus(403);
+  }
   res.sendStatus(200);  // ack ngay, xử lý ngầm
   try {
     const body = req.body;
@@ -1974,7 +2375,12 @@ async function handleFbMessagingEvent(pageId, event) {
       } catch (e) { console.log('[fb-webhook] fetch profile err:', e.message); }
     }
 
-    stmts.upsertFbConvo.run(conversationId, pageId, customerPsid, customerName, customerAvatar, content.slice(0, 200), ts);
+    let snippet = content.slice(0, 200);
+    if (!snippet && event.message.attachments?.length) {
+      const t = event.message.attachments[0].type;
+      snippet = t === 'image' ? '📷 Hình ảnh' : t === 'video' ? '🎬 Video' : t === 'audio' ? '🎤 Âm thanh' : '📎 Đính kèm';
+    }
+    stmts.upsertFbConvo.run(conversationId, pageId, customerPsid, customerName, customerAvatar, snippet, ts);
     stmts.insertFbMessage.run(
       msgId, pageId, conversationId,
       senderPsid, customerName || null, recipientPsid,
@@ -2214,9 +2620,8 @@ app.post('/api/fb/pages', async (req, res) => {
     const avatar = data.picture?.data?.url || null;
     const igId = data.instagram_business_account?.id || null;
     stmts.upsertFbPage.run(String(pageId), realName, avatar, accessToken, null, igId, null);
-    try {
-      await fetch(`${FB_GRAPH_API}/${pageId}/subscribed_apps?subscribed_fields=messages,messaging_postbacks,message_echoes,message_deliveries,message_reads&access_token=${accessToken}`, { method: 'POST' });
-    } catch (e) { console.log('[fb] subscribe err:', e.message); }
+    try { await fbSubscribePage(String(pageId), accessToken); }
+    catch (e) { console.log('[fb] subscribe err:', e.message); }
     res.json({ ok: true, data: { pageId, name: realName, instagramId: igId } });
   } catch (e) { res.json({ ok: false, error: e.message }); }
 });
@@ -2246,6 +2651,9 @@ app.post('/api/fb/pages/:pageId/update-token', async (req, res) => {
     const avatar = data.picture?.data?.url || page.avatar;
     const igId = data.instagram_business_account?.id || page.instagramId;
     stmts.upsertFbPage.run(pageId, data.name || page.name, avatar, accessToken, null, igId, null);
+    // Token mới → subscribe lại webhook (theo Chatwoot reauthorize flow)
+    try { await fbSubscribePage(pageId, accessToken); }
+    catch (e) { console.log('[fb] resubscribe err:', e.message); }
     res.json({ ok: true, data: { pageId, name: data.name, instagramId: igId } });
   } catch (e) { res.json({ ok: false, error: e.message }); }
 });
@@ -2651,20 +3059,23 @@ function resolveOpenAiModel(model) {
   return 'gpt-5.4-mini';
 }
 
-async function aiViaOpenAiApi({ sys, messages, model, apiKey, purpose = 'chat' }, res) {
+async function aiViaOpenAiApi({ sys, dynamic = '', messages, model, apiKey, purpose = 'chat' }, res) {
   if (!apiKey) return res.json({ ok: false, error: 'Chưa nhập OpenAI API key trong Cài đặt' });
   const realModel = resolveOpenAiModel(model);
   // Model mới (GPT-5.x, GPT-4.1, o1, o3) dùng max_completion_tokens
   // Model cũ (GPT-4o, GPT-4, GPT-3.5) vẫn dùng max_tokens
   const isNewModel = /^(gpt-5|gpt-4\.1|o1|o3)/i.test(realModel);
   const tokenParam = isNewModel ? 'max_completion_tokens' : 'max_tokens';
+  // OpenAI auto-cache theo prefix token: phần tĩnh đứng TRƯỚC, thread_context động ghép sau cùng
+  // → prefix tĩnh vẫn cache hit dù dynamic đổi theo khách.
+  const systemContent = dynamic ? sys + dynamic : sys;
   try {
     const r = await fetch('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'authorization': 'Bearer ' + apiKey },
       body: JSON.stringify({
         model: realModel,
-        messages: [{ role: 'system', content: sys }, ...messages.map(m => {
+        messages: [{ role: 'system', content: systemContent }, ...messages.map(m => {
           if (typeof m.content === 'string') return { role: m.role, content: m.content };
           // Array content → chat.completions multimodal format
           const parts = m.content.map(c => {
@@ -2692,7 +3103,12 @@ async function aiViaOpenAiApi({ sys, messages, model, apiKey, purpose = 'chat' }
   } catch (e) { res.json({ ok: false, error: e.message }); }
 }
 
-const CHATGPT_OAUTH_MODELS = new Set(['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2-codex', 'gpt-5.2', 'gpt-5.1-codex', 'gpt-5.1-codex-max', 'gpt-5.1-codex-mini', 'gpt-5.1']);
+const CHATGPT_OAUTH_MODEL_IDS = [
+  'gpt-5.4-mini',
+  'gpt-5.5',
+  'gpt-5.4-nano',
+];
+const CHATGPT_OAUTH_MODELS = new Set(CHATGPT_OAUTH_MODEL_IDS);
 
 function resolveChatGptOAuthModel(model) {
   const selected = String(model || '');
@@ -2952,11 +3368,13 @@ app.post('/api/settings/local/test', async (req, res) => {
 });
 
 app.post('/api/ai/chat-stream', (req, res) => {
-  const { messages = [], systemPrompt, threadContext } = req.body || {};
+  const { messages = [], systemPrompt, threadContext, task } = req.body || {};
   if (!Array.isArray(messages) || !messages.length) return res.status(400).end('Thiếu messages');
 
-  const base = systemPrompt || assembleSystemPrompt('full');
-  const sys = base + (threadContext ? `\n\n<thread_context>\n${threadContext}\n</thread_context>` : '');
+  // task='advisor-lite' (4 nút coaching) → bỏ escalation; mặc định 'advisor' → full
+  const base = systemPrompt || buildSysPrompt(task === 'advisor-lite' ? 'advisor-lite' : 'advisor');
+  const dynamic = threadContext ? `\n\n<thread_context>\n${threadContext}\n</thread_context>` : '';
+  const sys = base + dynamic;
 
   const settings = getAiSettings();
   const provider = settings.provider || 'claude-cli';
@@ -2982,8 +3400,9 @@ app.post('/api/ai/chat-stream', (req, res) => {
         res.end();
       },
     };
-    if (provider === 'anthropic') return aiViaAnthropicApi({ sys, messages, model, apiKey: settings.anthropicKey, purpose: 'advisor-stream' }, fakeRes);
-    if (provider === 'openai') return aiViaOpenAiApi({ sys, messages, model, apiKey: settings.openaiKey, purpose: 'advisor-stream' }, fakeRes);
+    // anthropic/openai: truyền base (tĩnh, cacheable) + dynamic riêng để cache phần brand prompt
+    if (provider === 'anthropic') return aiViaAnthropicApi({ sys: base, dynamic, messages, model, apiKey: settings.anthropicKey, purpose: 'advisor-stream' }, fakeRes);
+    if (provider === 'openai') return aiViaOpenAiApi({ sys: base, dynamic, messages, model, apiKey: settings.openaiKey, purpose: 'advisor-stream' }, fakeRes);
     if (provider === 'chatgpt-oauth') return aiViaChatGptOAuth({ sys, messages, model }, fakeRes);
     if (provider === 'local') return aiViaLocalLlm({ sys, messages, model, baseUrl: settings.localUrl }, fakeRes);
   }
@@ -3051,28 +3470,226 @@ app.post('/api/ai/chat-stream', (req, res) => {
   });
 });
 
+function pickAdvisorMessageText(content) {
+  if (typeof content === 'string') return content;
+  if (!content || typeof content !== 'object') return '';
+  return content.msg || content.text || content.title || content.description || content.href || JSON.stringify(content);
+}
+
+function normalizeAdvisorMessages(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .slice(-15)
+    .map((m) => {
+      const text = String(m.text || pickAdvisorMessageText(m.content) || '').replace(/\s+/g, ' ').trim();
+      if (!text) return null;
+      const ts = Number(m.ts) || Date.now();
+      return {
+        ts,
+        fromName: String(m.fromName || '').slice(0, 80),
+        isSelf: !!m.isSelf,
+        text: text.slice(0, 700),
+      };
+    })
+    .filter(Boolean);
+}
+
+function buildAdvisorThreadContext({ threadName, messages }) {
+  const safeName = String(threadName || 'Khách Zalo').slice(0, 120);
+  const lines = messages.map((m) => {
+    const when = new Date(m.ts).toLocaleString('vi-VN', {
+      timeZone: 'Asia/Ho_Chi_Minh',
+      hour: '2-digit',
+      minute: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+    });
+    const who = m.isSelf ? 'TÔI' : (m.fromName || 'KHÁCH');
+    return `[${when}] ${who}: ${m.text}`;
+  });
+  return `Hội thoại Zalo với ${safeName}:\n${lines.join('\n')}`;
+}
+
+function parseSalesSuggestions(rawText, limit = 2) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return [];
+  const max = Math.max(1, parseInt(limit) || 2);
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    const arr = Array.isArray(parsed) ? parsed : parsed?.suggestions;
+    if (Array.isArray(arr)) {
+      return arr
+        .map(item => (typeof item === 'string' ? item : item?.text))
+        .map(text => String(text || '').trim())
+        .filter(Boolean)
+        .slice(0, max)
+        .map(text => ({ text }));
+    }
+  } catch {}
+  return cleaned
+    .split(/\n+/)
+    .map(line => line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim())
+    .filter(Boolean)
+    .slice(0, max)
+    .map(text => ({ text }));
+}
+
+function parseAdvisorChatResult(rawText) {
+  const raw = String(rawText || '').trim();
+  if (!raw) return { answer: '', suggestions: [] };
+  const cleaned = raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  try {
+    const parsed = JSON.parse(cleaned);
+    const answer = String(parsed?.answer || parsed?.analysis || '').trim();
+    const suggestions = parseSalesSuggestions(JSON.stringify({ suggestions: parsed?.suggestions || [] }), 3);
+    return { answer, suggestions };
+  } catch {}
+  return {
+    answer: cleaned,
+    suggestions: parseSalesSuggestions(cleaned, 3),
+  };
+}
+
+function callAiTextProvider({ base, dynamic, sys, messages, settings, purpose }) {
+  const provider = settings.provider || 'claude-cli';
+  const model = settings.model || 'sonnet';
+  return new Promise((resolve) => {
+    let settled = false;
+    const fakeRes = {
+      json: (obj) => {
+        if (settled) return;
+        settled = true;
+        resolve(obj || { ok: false, error: 'AI không trả dữ liệu' });
+      },
+    };
+    try {
+      if (provider === 'anthropic') return aiViaAnthropicApi({ sys: base, dynamic, messages, model, apiKey: settings.anthropicKey, purpose }, fakeRes);
+      if (provider === 'openai') return aiViaOpenAiApi({ sys: base, dynamic, messages, model, apiKey: settings.openaiKey, purpose }, fakeRes);
+      if (provider === 'chatgpt-oauth') return aiViaChatGptOAuth({ sys, messages, model }, fakeRes);
+      if (provider === 'local') return aiViaLocalLlm({ sys, messages, model, baseUrl: settings.localUrl }, fakeRes);
+      const turnLines = messages.map(m => `[${m.role === 'user' ? 'HC' : 'Bạn (AI)'}]\n${m.content}`).join('\n\n');
+      aiViaClaudeCli({ sys, userMsg: turnLines, model }, fakeRes);
+    } catch (e) {
+      resolve({ ok: false, error: e.message });
+    }
+  });
+}
+
+app.post('/api/ai/sales-suggestions', async (req, res) => {
+  const { threadId, threadName } = req.body || {};
+  if (!threadId) return res.json({ ok: false, error: 'Thiếu threadId' });
+
+  const contextMessages = normalizeAdvisorMessages(req.body?.messages);
+  if (!contextMessages.length) return res.json({ ok: false, error: 'Chưa có đủ nội dung hội thoại để gợi ý' });
+
+  const threadContext = buildAdvisorThreadContext({ threadName, messages: contextMessages });
+  const base = buildSysPrompt('advisor-lite');
+  const dynamic = `\n\n<thread_context>\n${threadContext}\n</thread_context>`;
+  const sys = base + dynamic;
+  const messages = [{
+    role: 'user',
+    content: [
+      'Bạn là cố vấn chốt sale bên phải cửa sổ chat Zalo.',
+      'Dựa trên bối cảnh hội thoại, hãy đề xuất đúng 2 câu trả lời ngắn để nhân viên có thể gửi cho khách.',
+      'Giọng tự nhiên, lịch sự, có định hướng chốt sale hoặc kéo khách sang bước tiếp theo nhưng không ép mua.',
+      'Không tự nhận là AI, không giải thích, không markdown.',
+      'Chỉ trả JSON hợp lệ theo schema: {"suggestions":[{"text":"..."},{"text":"..."}]}',
+    ].join('\n'),
+  }];
+
+  const settings = getAiSettings();
+  const aiResult = await callAiTextProvider({
+    base,
+    dynamic,
+    sys,
+    messages,
+    settings,
+    purpose: 'sales-suggestions',
+  });
+  if (!aiResult?.ok) return res.json({ ok: false, error: aiResult?.error || 'AI lỗi không rõ' });
+
+  const suggestions = parseSalesSuggestions(aiResult.data?.content);
+  if (!suggestions.length) return res.json({ ok: false, error: 'AI chưa trả về gợi ý phù hợp' });
+  res.json({ ok: true, suggestions });
+});
+
+app.post('/api/ai/sales-advisor-chat', async (req, res) => {
+  const { threadId, threadName } = req.body || {};
+  const question = String(req.body?.question || '').trim().slice(0, 1200);
+  if (!threadId) return res.json({ ok: false, error: 'Thiếu threadId' });
+  if (!question) return res.json({ ok: false, error: 'Thiếu câu hỏi' });
+
+  const contextMessages = normalizeAdvisorMessages(req.body?.messages);
+  if (!contextMessages.length) return res.json({ ok: false, error: 'Chưa có đủ nội dung hội thoại để hỏi AI' });
+
+  const safeHistory = (Array.isArray(req.body?.history) ? req.body.history : [])
+    .slice(-4)
+    .map((item, idx) => {
+      const q = String(item?.question || '').replace(/\s+/g, ' ').trim().slice(0, 500);
+      const a = String(item?.answer || '').replace(/\s+/g, ' ').trim().slice(0, 800);
+      const suggestions = parseSalesSuggestions(JSON.stringify({ suggestions: item?.suggestions || [] }), 3)
+        .map(s => `- ${s.text}`)
+        .join('\n');
+      return [`Lượt ${idx + 1}:`, q ? `NV hỏi: ${q}` : '', a ? `AI trả lời: ${a}` : '', suggestions ? `Câu đã gợi ý:\n${suggestions}` : '']
+        .filter(Boolean)
+        .join('\n');
+    })
+    .filter(Boolean)
+    .join('\n\n');
+
+  const threadContext = buildAdvisorThreadContext({ threadName, messages: contextMessages });
+  const base = buildSysPrompt('advisor-lite');
+  const dynamic = `\n\n<thread_context>\n${threadContext}\n</thread_context>`;
+  const sys = base + dynamic;
+  const messages = [{
+    role: 'user',
+    content: [
+      'Bạn là cố vấn chốt sale nội bộ cho nhân viên đang chat Zalo.',
+      'Nhân viên có thể hỏi thêm cách xử lý, ví dụ muốn chốt thêm sản phẩm, viết mềm hơn, hoặc xử lý khách do dự.',
+      safeHistory ? `=== LỊCH SỬ HỎI CỐ VẤN GẦN ĐÂY ===\n${safeHistory}` : '',
+      `=== CÂU HỎI HIỆN TẠI ===\n${question}`,
+      'Hãy trả lời ngắn gọn, thực chiến, dựa sát hội thoại hiện tại.',
+      'Nếu phù hợp, đề xuất upsell/cross-sell thêm sản phẩm hoặc bước chốt tiếp theo dựa trên Knowledge Base trong system prompt.',
+      'Không tự nhận là AI, không giải thích dài, không markdown.',
+      'Chỉ trả JSON hợp lệ theo schema: {"answer":"nhận định ngắn cho nhân viên","suggestions":[{"text":"câu có thể gửi khách"}]}',
+      'Mỗi suggestions[].text là một câu/đoạn có thể copy gửi thẳng cho khách, xưng "anh/em" tự nhiên theo ngữ cảnh, tối đa 3 gợi ý.',
+    ].filter(Boolean).join('\n\n'),
+  }];
+
+  const settings = getAiSettings();
+  const aiResult = await callAiTextProvider({
+    base,
+    dynamic,
+    sys,
+    messages,
+    settings,
+    purpose: 'sales-advisor-chat',
+  });
+  if (!aiResult?.ok) return res.json({ ok: false, error: aiResult?.error || 'AI lỗi không rõ' });
+
+  const parsed = parseAdvisorChatResult(aiResult.data?.content);
+  if (!parsed.answer && !parsed.suggestions.length) return res.json({ ok: false, error: 'AI chưa trả về nội dung phù hợp' });
+  res.json({ ok: true, answer: parsed.answer, suggestions: parsed.suggestions });
+});
+
 app.post('/api/ai/chat', (req, res) => {
   const { messages = [], systemPrompt, threadContext, task } = req.body;
   if (!Array.isArray(messages) || !messages.length) return res.json({ ok: false, error: 'Thiếu messages' });
 
-  // task='quick' → prompt ngắn (3K) | task='advisor' (default) → prompt full (17K)
-  let sys;
-  if (systemPrompt) {
-    sys = systemPrompt;
-  } else {
-    sys = buildSysPrompt(task === 'quick' ? 'quick' : 'advisor');
-  }
-  if (threadContext) sys += `\n\n<thread_context>\n${threadContext}\n</thread_context>`;
+  // task='quick' → prompt ngắn | 'advisor-lite' → bỏ escalation | 'advisor' (default) → full
+  const base = systemPrompt || buildSysPrompt(task === 'quick' ? 'quick' : (task === 'advisor-lite' ? 'advisor-lite' : 'advisor'));
+  const dynamic = threadContext ? `\n\n<thread_context>\n${threadContext}\n</thread_context>` : '';
+  const sys = base + dynamic;  // dùng cho provider không tách cache (claude-cli/chatgpt-oauth/local)
 
   const settings = getAiSettings();
   const provider = settings.provider || 'claude-cli';
   const model = settings.model || 'sonnet';
 
   if (provider === 'anthropic') {
-    return aiViaAnthropicApi({ sys, messages, model, apiKey: settings.anthropicKey, purpose: task || 'advisor' }, res);
+    return aiViaAnthropicApi({ sys: base, dynamic, messages, model, apiKey: settings.anthropicKey, purpose: task || 'advisor' }, res);
   }
   if (provider === 'openai') {
-    return aiViaOpenAiApi({ sys, messages, model, apiKey: settings.openaiKey, purpose: task || 'advisor' }, res);
+    return aiViaOpenAiApi({ sys: base, dynamic, messages, model, apiKey: settings.openaiKey, purpose: task || 'advisor' }, res);
   }
   if (provider === 'chatgpt-oauth') {
     return aiViaChatGptOAuth({ sys, messages, model }, res);
@@ -3252,6 +3869,139 @@ app.post('/api/chat/schedule', (req, res) => {
   res.json({ ok: true, id: r.lastInsertRowid });
 });
 app.get('/api/chat/scheduled/:ownId', (req, res) => res.json({ ok: true, data: stmts.listScheduled.all(req.params.ownId) }));
+
+app.get('/api/rhino-report/config', (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  const cfg = getRhinoReportConfig();
+  res.json({
+    ok: true,
+    data: {
+      ...publicRhinoReportConfig(cfg),
+      leadNotify: publicRhinoLeadNotifyConfig(getRhinoLeadNotifyConfig(cfg)),
+    },
+    logs: stmts.listRhinoReportLogs.all(20),
+  });
+});
+
+app.post('/api/rhino-report/config', (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  try {
+    const oldCfg = getRhinoReportConfig();
+    const body = req.body || {};
+    const botToken = body.botToken && !String(body.botToken).includes('...')
+      ? String(body.botToken).trim()
+      : oldCfg.botToken;
+    const cfg = normalizeRhinoReportConfig({
+      enabled: body.enabled ?? oldCfg.enabled,
+      ownId: body.ownId ?? oldCfg.ownId,
+      threadId: body.threadId ?? oldCfg.threadId,
+      threadType: body.threadType ?? oldCfg.threadType,
+      rhinoBaseUrl: body.rhinoBaseUrl ?? oldCfg.rhinoBaseUrl,
+      botToken,
+      send0900: body.send0900 ?? oldCfg.send0900,
+      send1140: body.send1140 ?? oldCfg.send1140,
+      send1720: body.send1720 ?? oldCfg.send1720,
+      send2150: body.send2150 ?? oldCfg.send2150,
+      graceMinutes: body.graceMinutes ?? oldCfg.graceMinutes,
+      includeLink: body.includeLink ?? oldCfg.includeLink,
+    });
+    stmts.upsertRhinoReportConfig.run(cfg);
+    if (body.leadNotifyEnabled !== undefined) {
+      stmts.setSetting.run('rhinoLeadNotify.enabled', Number(body.leadNotifyEnabled) ? '1' : '0');
+    }
+    if (body.leadNotifyThreadId !== undefined) {
+      stmts.setSetting.run('rhinoLeadNotify.threadId', String(body.leadNotifyThreadId || '').trim());
+    }
+    res.json({
+      ok: true,
+      data: {
+        ...publicRhinoReportConfig(cfg),
+        leadNotify: publicRhinoLeadNotifyConfig(getRhinoLeadNotifyConfig(cfg)),
+      },
+    });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/rhino-lead-notify', async (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  try {
+    const cfg = getRhinoLeadNotifyConfig();
+    validateRhinoLeadNotifyRequest(req, cfg);
+    if (!cfg.enabled && !req.body?.force) {
+      return res.json({ ok: true, skipped: true, reason: 'disabled' });
+    }
+    if (!cfg.ownId || !cfg.threadId) throw new Error('Chưa chọn tài khoản/nhóm nhận lead RHINO trong Zalo Agent');
+    const lead = req.body?.lead && typeof req.body.lead === 'object' ? req.body.lead : req.body || {};
+    if (!cleanLeadText(lead.phone || lead.zalo)) throw new Error('Lead RHINO thiếu số điện thoại');
+    const text = buildRhinoLeadNotifyText(req.body || {});
+    const result = await ZM.sendMessage(cfg.ownId, cfg.threadId, cfg.threadType, text);
+    res.json({ ok: true, data: result, text });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/rhino-sheet-lead-notify', async (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  try {
+    validateRhinoSheetLeadRequest(req);
+    const cfg = getRhinoLeadNotifyConfig();
+    if (!cfg.enabled) {
+      return res.json({ ok: true, skipped: true, reason: 'disabled' });
+    }
+    if (!cfg.ownId || !cfg.threadId) throw new Error('Chưa chọn tài khoản/nhóm nhận lead RHINO trong Zalo Agent');
+    const row = req.body?.row && typeof req.body.row === 'object' ? req.body.row : req.body || {};
+    const lead = normalizeRhinoSheetLead(row);
+    if (!cleanLeadText(lead.phone)) throw new Error('Lead Google Sheet thiếu số điện thoại');
+    const text = buildRhinoLeadNotifyText({ lead });
+    const result = await ZM.sendMessage(cfg.ownId, cfg.threadId, cfg.threadType, text);
+    res.json({ ok: true, data: result, lead, text });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/rhino-report/test-send', async (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  try {
+    const cfg = getRhinoReportConfig();
+    validateRhinoReportConfig(cfg, true);
+    const frameKey = String(req.body?.frameKey || req.body?.frame_key || 'f1720');
+    const reportDate = String(req.body?.date || vnNowParts().date).slice(0, 10);
+    const send = Number(req.body?.send || 0) === 1;
+    const result = await sendRhinoReportFrame(cfg, frameKey, {
+      reportDate,
+      dryRun: !send,
+      manual: true,
+      ignoreSent: true,
+      markSent: false,
+    });
+    res.json({ ok: true, data: result });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
+
+app.post('/api/rhino-report/send-now', async (req, res) => {
+  if (disabledFeatureResponse(res, 'rhino-auto-report')) return;
+  try {
+    const cfg = getRhinoReportConfig();
+    validateRhinoReportConfig(cfg, true);
+    const frameKey = String(req.body?.frameKey || req.body?.frame_key || 'f1720');
+    const reportDate = String(req.body?.date || vnNowParts().date).slice(0, 10);
+    const result = await sendRhinoReportFrame(cfg, frameKey, {
+      reportDate,
+      manual: true,
+      ignoreSent: !!req.body?.force,
+      markSent: true,
+    });
+    res.json({ ok: true, data: result });
+  } catch (e) {
+    res.json({ ok: false, error: e.message });
+  }
+});
 
 app.get('/api/chat/auto-replies/:ownId', (req, res) => res.json({ ok: true, data: stmts.listAutoReplies.all(req.params.ownId) }));
 app.post('/api/chat/auto-replies', (req, res) => {
@@ -3862,14 +4612,60 @@ app.get('/api/chat/all-groups/:ownId', async (req, res) => {
   } catch (e) { res.json({ ok: false, error: e.message }); }
 });
 app.get('/api/chat/group-members/:ownId/:groupId', async (req, res) => {
-  try { res.json({ ok: true, data: await ZM.getGroupMembers(req.params.ownId, req.params.groupId) }); }
+  try {
+    const result = await ZM.getGroupMembersDetailed(req.params.ownId, req.params.groupId);
+    res.json({
+      ok: true,
+      data: result.members,
+      meta: {
+        totalMember: result.totalMember || 0,
+        scanned: result.members.length,
+        partial: !!result.partial,
+        lockViewMember: result.lockViewMember,
+        hasMoreMember: !!result.hasMoreMember,
+      },
+    });
+  }
   catch (e) { res.json({ ok: false, error: e.message }); }
+});
+app.post('/api/chat/group-members/:ownId/:groupId/unlock-view', async (req, res) => {
+  if (req.body?.confirm !== true) return res.json({ ok: false, error: 'Cần xác nhận trước khi đổi cấu hình nhóm' });
+  try {
+    const result = await ZM.getGroupMembersWithTemporaryUnlock(req.params.ownId, req.params.groupId);
+    res.json({
+      ok: true,
+      data: result.members,
+      meta: {
+        totalMember: result.totalMember || 0,
+        scanned: result.members.length,
+        partial: !!result.partial,
+        lockViewMember: result.lockViewMember,
+        hasMoreMember: !!result.hasMoreMember,
+        temporaryUnlocked: !!result.temporaryUnlocked,
+        previousLockViewMember: result.previousLockViewMember,
+        restoredLockViewMember: result.restoredLockViewMember,
+        restoreError: result.restoreError || '',
+      },
+    });
+  } catch (e) {
+    const msg = e?.message || String(e);
+    const hint = /166|không đủ quyền/i.test(msg) ? 'Tài khoản hiện tại không đủ quyền đổi cấu hình nhóm.' : '';
+    res.json({ ok: false, error: hint ? `${hint} ${msg}` : msg });
+  }
 });
 app.post('/api/chat/group-link-members', async (req, res) => {
   const { ownId, link } = req.body;
   if (!ownId || !link) return res.json({ ok: false, error: 'Thiếu ownId hoặc link' });
   try { res.json({ ok: true, data: await ZM.getMembersFromLink(ownId, link, 20) }); }
   catch (e) { res.json({ ok: false, error: e.message }); }
+});
+app.post('/api/chat/_harvest/:ownId/:groupId', async (req, res) => {
+  try {
+    const s = ZM.getSession(req.params.ownId);
+    if (!s) return res.json({ ok: false, error: 'Account chưa kết nối' });
+    const { harvestLive } = require('./harvest_live');
+    res.json({ ok: true, data: await harvestLive(s.api, req.params.groupId) });
+  } catch (e) { res.json({ ok: false, error: e.message }); }
 });
 app.get('/api/chat/received-requests/:ownId', async (req, res) => {
   try { res.json({ ok: true, data: await ZM.getReceivedRequests(req.params.ownId) }); }
@@ -3924,6 +4720,7 @@ setInterval(async () => {
         .then(() => stmts.updateScheduled.run('sent', item.id))
         .catch(() => stmts.updateScheduled.run('failed', item.id));
     }
+    if (!isFeatureDisabled('rhino-auto-report')) await runRhinoReportScheduler();
   } catch (e) { console.error('scheduler error', e); }
 }, 30000);
 
@@ -3951,4 +4748,6 @@ server.listen(PORT, HOST || undefined, () => {
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : PORT;
   console.log(`OMNI AI MARKETING Web UI: http://${HOST || 'localhost'}:${port}`);
+  // Heal webhook subscriptions cho mọi Fanpage đã kết nối (theo Chatwoot)
+  fbResubscribeAllPages().catch(e => console.log('[fb-boot] resubscribe error:', e.message));
 });

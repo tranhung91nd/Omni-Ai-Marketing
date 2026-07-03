@@ -728,33 +728,347 @@ async function removeUserFromGroup(ownId, userId, groupId) {
   if (!s) throw new Error('Account chưa kết nối');
   return await s.api.removeUserFromGroup(userId, groupId);
 }
-async function getGroupMembers(ownId, groupId) {
+function cleanGroupMemberId(id) {
+  return String(id || '').trim().replace(/_\d+$/, '');
+}
+function normalizeGroupMemberCandidate(item) {
+  if (item == null) return null;
+  if (typeof item === 'string' || typeof item === 'number') {
+    const rawId = String(item).trim();
+    const userId = cleanGroupMemberId(rawId);
+    return userId ? { userId, rawId } : null;
+  }
+  if (typeof item !== 'object') return null;
+  const rawId = String(item.id || item.userId || item.uid || item.memberId || '').trim();
+  const userId = cleanGroupMemberId(rawId);
+  if (!userId) return null;
+  return {
+    userId,
+    rawId,
+    displayName: item.displayName || item.dName || item.zaloName || '',
+    zaloName: item.zaloName || '',
+    avatar: item.avatar || item.avatar_25 || '',
+    globalId: item.globalId || '',
+  };
+}
+function mergeGroupMemberCandidate(memberMap, item) {
+  const member = normalizeGroupMemberCandidate(item);
+  if (!member) return;
+  const prev = memberMap.get(member.userId) || {};
+  memberMap.set(member.userId, {
+    ...prev,
+    ...Object.fromEntries(Object.entries(member).filter(([, value]) => value)),
+  });
+}
+function addGroupMemberList(memberMap, list) {
+  if (Array.isArray(list)) {
+    for (const item of list) mergeGroupMemberCandidate(memberMap, item);
+    return;
+  }
+  if (list && typeof list === 'object') {
+    for (const [key, value] of Object.entries(list)) {
+      if (value && typeof value === 'object') mergeGroupMemberCandidate(memberMap, { id: key, ...value });
+      else mergeGroupMemberCandidate(memberMap, key);
+    }
+  }
+}
+function mergeMemberArrays(...lists) {
+  const memberMap = new Map();
+  for (const list of lists) addGroupMemberList(memberMap, list);
+  return Array.from(memberMap.values());
+}
+function pickGroupInfo(info, groupId) {
+  const targetId = String(groupId);
+  const map = info?.gridInfoMap;
+  if (map && typeof map === 'object') {
+    if (map[targetId]) return map[targetId];
+    const byGroupId = Object.values(map).find(g => String(g?.groupId || '') === targetId);
+    if (byGroupId) return byGroupId;
+    const first = Object.values(map)[0];
+    if (first) return first;
+  }
+  return info || {};
+}
+function collectGroupMemberCandidates(info, groupId) {
+  const group = pickGroupInfo(info, groupId);
+  const memberMap = new Map();
+  for (const list of [
+    group.memberIds,
+    group.currentMems,
+    group.memVerList,
+    group.members,
+    group.memberList,
+    group.mems,
+    info?.memberIds,
+    info?.currentMems,
+    info?.memVerList,
+  ]) addGroupMemberList(memberMap, list);
+  return { group, members: Array.from(memberMap.values()) };
+}
+function getGroupMemberTotal(group, info) {
+  return Number(group?.totalMember || info?.totalMember || 0);
+}
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+function settingBool(value) {
+  return value === true || Number(value) === 1;
+}
+function buildPreservedGroupSettings(setting, overrides = {}) {
+  if (!setting || typeof setting !== 'object') throw new Error('Không đọc được cấu hình hiện tại của nhóm');
+  const keys = [
+    'blockName',
+    'signAdminMsg',
+    'setTopicOnly',
+    'enableMsgHistory',
+    'joinAppr',
+    'lockCreatePost',
+    'lockCreatePoll',
+    'lockSendMsg',
+    'lockViewMember',
+  ];
+  const out = {};
+  for (const key of keys) out[key] = settingBool(setting[key]);
+  return { ...out, ...overrides };
+}
+async function readGroupSettings(api, groupId) {
+  const info = await api.getGroupInfo(groupId);
+  const group = pickGroupInfo(info, groupId);
+  const setting = group?.setting || info?.setting;
+  if (!setting || typeof setting !== 'object') throw new Error('Không đọc được cấu hình hiện tại của nhóm');
+  return { info, group, setting };
+}
+async function updateGroupMemberListLock(api, groupId, locked, knownSetting = null) {
+  if (typeof api.updateGroupSettings !== 'function') throw new Error('Thư viện Zalo chưa hỗ trợ đổi cấu hình nhóm');
+  const setting = knownSetting || (await readGroupSettings(api, groupId)).setting;
+  const options = buildPreservedGroupSettings(setting, { lockViewMember: !!locked });
+  await api.updateGroupSettings(options, String(groupId));
+  return options;
+}
+function getGroupMemberPageLimit(totalMember, fallback = 100) {
+  const fallbackLimit = Math.max(1, Number(fallback) || 100);
+  const total = Number(totalMember || 0);
+  if (!total) return Math.min(200, fallbackLimit);
+  return Math.min(200, Math.max(fallbackLimit, Math.ceil(total / 10) + 5));
+}
+function normalizeGroupInviteLink(detail) {
+  if (!detail) return '';
+  if (typeof detail === 'string') return detail.trim();
+  return String(detail.link || detail.url || detail.data?.link || '').trim();
+}
+const RAW_GROUP_INFO_PAGE_API = '__hcGetGroupInfoPage';
+function buildRawGroupInfoParams(groupId, page, count, variant, imei) {
+  const grid = String(groupId);
+  const gridVerMapZero = JSON.stringify({ [grid]: 0 });
+  const gridVerMapPage = JSON.stringify({ [grid]: page });
+  const common = { avatar_size: 120, member_avatar_size: 120, count, imei };
+  switch (variant) {
+    case 0: return { gridVerMap: gridVerMapZero, mpage: page, ...common };
+    case 1: return { gridVerMap: gridVerMapZero, page, ...common };
+    case 2: return { grid, page, ...common };
+    case 3: return { grid, mpage: page, ...common };
+    case 4: return { gridVerMap: gridVerMapPage, ...common };
+    case 5: return { gridVerMap: gridVerMapPage, page, ...common };
+    default: return { gridVerMap: gridVerMapZero, ...common };
+  }
+}
+function ensureRawGroupInfoPageApi(api) {
+  if (typeof api?.[RAW_GROUP_INFO_PAGE_API] === 'function') return true;
+  if (typeof api?.custom !== 'function') return false;
+  try {
+    api.custom(RAW_GROUP_INFO_PAGE_API, async ({ ctx, utils, props }) => {
+      const serviceURL = utils.makeURL(`${api.zpwServiceMap.group[0]}/api/group/getmg-v2`);
+      const params = buildRawGroupInfoParams(props.groupId, props.page || 1, props.count || 50, props.variant || 0, ctx.imei);
+      const encryptedParams = utils.encodeAES(JSON.stringify(params));
+      const response = await utils.request(serviceURL, {
+        method: 'POST',
+        body: new URLSearchParams({ params: encryptedParams }),
+      });
+      return utils.resolve(response);
+    });
+    return true;
+  } catch (e) {
+    console.warn(`[group-members] raw group info API init failed: ${e?.message || e}`);
+    return false;
+  }
+}
+function getRawGroupMemberPageLimit(totalMember) {
+  const total = Number(totalMember || 0);
+  if (!total) return 10;
+  return Math.min(80, Math.max(10, Math.ceil(total / 50) + 5));
+}
+async function getGroupMembersFromRawPages(api, groupId, expectedTotal = 0, currentCount = 0) {
+  if (!ensureRawGroupInfoPageApi(api)) return [];
+  const variants = [0, 1, 2, 3, 4, 5];
+  const pageLimit = getRawGroupMemberPageLimit(expectedTotal);
+  let best = [];
+  for (const variant of variants) {
+    const memberMap = new Map();
+    for (let page = 1; page <= pageLimit; page++) {
+      const before = memberMap.size;
+      try {
+        const info = await api[RAW_GROUP_INFO_PAGE_API]({ groupId: String(groupId), page, count: 50, variant });
+        const { members } = collectGroupMemberCandidates(info, groupId);
+        addGroupMemberList(memberMap, members);
+      } catch (e) {
+        if (page === 1) console.warn(`[group-members] ${groupId}: raw variant ${variant} failed: ${e?.message || e}`);
+        break;
+      }
+      if (expectedTotal && memberMap.size >= expectedTotal) break;
+      if (page > 1 && memberMap.size === before) break;
+    }
+    const found = Array.from(memberMap.values());
+    if (found.length > best.length) best = found;
+    if (found.length > currentCount) {
+      console.warn(`[group-members] ${groupId}: raw variant ${variant} loaded ${found.length}/${expectedTotal || '?'} member ids`);
+    }
+    if (expectedTotal && best.length >= expectedTotal) break;
+  }
+  return best;
+}
+async function collectMembersFromGroupLinkInfo(api, link, maxPages = 100, expectedTotal = 0) {
+  const memberMap = new Map();
+  let groupInfo = null;
+  let pageLimit = Math.max(1, Number(maxPages) || 100);
+  for (let page = 1; page <= pageLimit; page++) {
+    const before = memberMap.size;
+    const r = await api.getGroupLinkInfo({ link, memberPage: page });
+    if (page === 1) {
+      groupInfo = { groupId: r.groupId, name: r.name, totalMember: r.totalMember, avatar: r.avt };
+      pageLimit = getGroupMemberPageLimit(r.totalMember || expectedTotal, pageLimit);
+    }
+    addGroupMemberList(memberMap, r.currentMems);
+    if (!r.hasMoreMember) break;
+    if (expectedTotal && memberMap.size >= expectedTotal) break;
+    if (page > 1 && memberMap.size === before) break;
+  }
+  return { group: groupInfo, members: Array.from(memberMap.values()) };
+}
+async function getGroupMembersFromExistingLink(api, groupId, expectedTotal = 0) {
+  if (typeof api.getGroupLinkDetail !== 'function' || typeof api.getGroupLinkInfo !== 'function') return [];
+  try {
+    const detail = await api.getGroupLinkDetail(String(groupId));
+    const link = normalizeGroupInviteLink(detail);
+    if (!link || Number(detail?.enabled) === 0) return [];
+    const pageLimit = getGroupMemberPageLimit(expectedTotal);
+    const { members } = await collectMembersFromGroupLinkInfo(api, link, pageLimit, expectedTotal);
+    if (members.length) console.warn(`[group-members] ${groupId}: loaded ${members.length} members via existing group link`);
+    return members;
+  } catch (e) {
+    console.warn(`[group-members] ${groupId}: existing group link scan failed: ${e?.message || e}`);
+    return [];
+  }
+}
+async function enrichGroupMembers(api, members) {
+  const out = [];
+  if (typeof api.getGroupMembersInfo === 'function') {
+    for (let i = 0; i < members.length; i += 50) {
+      const batch = members.slice(i, i + 50);
+      try {
+        const resp = await api.getGroupMembersInfo(batch.map(m => m.rawId || m.userId));
+        const profiles = resp?.profiles || {};
+        for (const m of batch) {
+          const p = profiles[m.userId] || profiles[m.rawId] || {};
+          out.push({
+            userId: m.userId,
+            displayName: p.displayName || p.zaloName || m.displayName || '',
+            zaloName: p.zaloName || m.zaloName || '',
+            avatar: p.avatar || m.avatar || '',
+            globalId: p.globalId || m.globalId || '',
+          });
+        }
+      } catch (e) { for (const m of batch) out.push(m); }
+    }
+  } else {
+    out.push(...members);
+  }
+  return out;
+}
+async function getGroupMembersDetailed(ownId, groupId) {
   const s = sessions.get(ownId);
   if (!s) throw new Error('Account chưa kết nối');
   try {
     const info = await s.api.getGroupInfo(groupId);
-    const rawIds = info?.gridInfoMap?.[groupId]?.memVerList || info?.memVerList || info?.memberIds || [];
-    if (!rawIds.length) return [];
-    const out = [];
-    const cleanId = (id) => String(id).replace(/_\d+$/, '');
-    if (typeof s.api.getGroupMembersInfo === 'function') {
-      for (let i = 0; i < rawIds.length; i += 50) {
-        const batch = rawIds.slice(i, i + 50);
-        try {
-          const resp = await s.api.getGroupMembersInfo(batch);
-          const profiles = resp?.profiles || {};
-          for (const raw of batch) {
-            const id = cleanId(raw);
-            const p = profiles[id] || profiles[raw] || {};
-            out.push({ userId: id, displayName: p.displayName || p.zaloName || '', zaloName: p.zaloName || '', avatar: p.avatar || '', globalId: p.globalId || '' });
-          }
-        } catch (e) { for (const raw of batch) out.push({ userId: cleanId(raw) }); }
+    const { group, members } = collectGroupMemberCandidates(info, groupId);
+    const totalMember = getGroupMemberTotal(group, info);
+    const hasMoreMember = Number(group?.hasMoreMember || info?.hasMoreMember || 0) > 0;
+    const lockViewMember = group?.setting?.lockViewMember ?? group?.lockViewMember ?? info?.setting?.lockViewMember ?? info?.lockViewMember;
+    let selectedMembers = members;
+    if ((totalMember && members.length < totalMember) || hasMoreMember) {
+      console.warn(`[group-members] ${groupId}: API returned ${members.length}/${totalMember} member ids`);
+      const linkMembers = await getGroupMembersFromExistingLink(s.api, groupId, totalMember);
+      const mergedLinkMembers = mergeMemberArrays(selectedMembers, linkMembers);
+      if (mergedLinkMembers.length > selectedMembers.length) selectedMembers = mergedLinkMembers;
+      if ((totalMember && selectedMembers.length < totalMember) || hasMoreMember) {
+        const rawMembers = await getGroupMembersFromRawPages(s.api, groupId, totalMember, selectedMembers.length);
+        const mergedRawMembers = mergeMemberArrays(selectedMembers, rawMembers);
+        if (mergedRawMembers.length > selectedMembers.length) selectedMembers = mergedRawMembers;
       }
-    } else {
-      for (const raw of rawIds) out.push({ userId: cleanId(raw) });
+      if (totalMember && selectedMembers.length < totalMember) {
+        console.warn(`[group-members] ${groupId}: still partial ${selectedMembers.length}/${totalMember}; lockViewMember=${lockViewMember ?? 'unknown'}`);
+      }
     }
-    return out;
-  } catch { return []; }
+    const enrichedMembers = selectedMembers.length ? await enrichGroupMembers(s.api, selectedMembers) : [];
+    return {
+      members: enrichedMembers,
+      totalMember,
+      partial: !!(totalMember && enrichedMembers.length < totalMember),
+      lockViewMember,
+      hasMoreMember,
+    };
+  } catch {
+    return { members: [], totalMember: 0, partial: false, lockViewMember: undefined, hasMoreMember: false };
+  }
+}
+async function getGroupMembers(ownId, groupId) {
+  const result = await getGroupMembersDetailed(ownId, groupId);
+  return result.members;
+}
+async function setGroupMemberListLock(ownId, groupId, locked) {
+  const s = sessions.get(ownId);
+  if (!s) throw new Error('Account chưa kết nối');
+  const { setting } = await readGroupSettings(s.api, groupId);
+  await updateGroupMemberListLock(s.api, groupId, locked, setting);
+  return { groupId: String(groupId), lockViewMember: !!locked };
+}
+async function getGroupMembersWithTemporaryUnlock(ownId, groupId) {
+  const s = sessions.get(ownId);
+  if (!s) throw new Error('Account chưa kết nối');
+  const { setting } = await readGroupSettings(s.api, groupId);
+  const wasLocked = settingBool(setting.lockViewMember);
+  if (!wasLocked) {
+    const result = await getGroupMembersDetailed(ownId, groupId);
+    return { ...result, temporaryUnlocked: false, restoredLockViewMember: false };
+  }
+
+  let restoreError = '';
+  let bestResult = null;
+  try {
+    await updateGroupMemberListLock(s.api, groupId, false, setting);
+    await sleep(900);
+    for (let i = 0; i < 3; i++) {
+      const result = await getGroupMembersDetailed(ownId, groupId);
+      if (!bestResult || result.members.length > bestResult.members.length) bestResult = result;
+      if (!result.partial) break;
+      await sleep(1200);
+    }
+  } finally {
+    try {
+      await updateGroupMemberListLock(s.api, groupId, true);
+    } catch (e) {
+      restoreError = e?.message || String(e);
+      console.warn(`[group-members] ${groupId}: failed to restore lockViewMember: ${restoreError}`);
+    }
+  }
+
+  const result = bestResult || { members: [], totalMember: 0, partial: false, lockViewMember: undefined, hasMoreMember: false };
+  return {
+    ...result,
+    temporaryUnlocked: true,
+    previousLockViewMember: true,
+    restoredLockViewMember: !restoreError,
+    restoreError,
+  };
 }
 async function getReceivedRequests(ownId) {
   const s = sessions.get(ownId);
@@ -818,17 +1132,7 @@ async function getMembersFromLink(ownId, link, maxPages = 10) {
   const s = sessions.get(ownId);
   if (!s) throw new Error('Account chưa kết nối');
   if (typeof s.api.getGroupLinkInfo !== 'function') throw new Error('Hàm getGroupLinkInfo không có trong zca-js');
-  const out = [];
-  let groupInfo = null;
-  for (let page = 1; page <= maxPages; page++) {
-    const r = await s.api.getGroupLinkInfo({ link, memberPage: page });
-    if (page === 1) groupInfo = { groupId: r.groupId, name: r.name, totalMember: r.totalMember, avatar: r.avt };
-    for (const m of (r.currentMems || [])) {
-      out.push({ userId: String(m.id), displayName: m.dName || m.zaloName || '', zaloName: m.zaloName || '', avatar: m.avatar || '' });
-    }
-    if (!r.hasMoreMember) break;
-  }
-  return { group: groupInfo, members: out };
+  return await collectMembersFromGroupLinkInfo(s.api, link, maxPages);
 }
 
 async function joinGroupByLink(ownId, link) {
@@ -968,7 +1272,7 @@ module.exports = {
   startQRLogin, loginFromStored, attachSession, getSession, listSessions, disconnectAccount, enrichThreadName,
   sendMessage, sendImage, getThreadInfo, getAllFriends, getAllGroups,
   findUserByPhone, sendFriendRequest, acceptFriendRequest, undoFriendRequest, rejectFriendRequest, removeFriend,
-  addUserToGroup, removeUserFromGroup, getGroupMembers, getMembersFromLink, joinGroupByLink, leaveGroup,
+  addUserToGroup, removeUserFromGroup, getGroupMembers, getGroupMembersDetailed, setGroupMemberListLock, getGroupMembersWithTemporaryUnlock, getMembersFromLink, joinGroupByLink, leaveGroup,
   getReceivedRequests, getSentRequests,
   getStickersBy, getStickerDetail, sendSticker,
   loadGroupHistory,

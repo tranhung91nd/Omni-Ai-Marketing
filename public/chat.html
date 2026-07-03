@@ -89,13 +89,13 @@
         </a>
       </div>
       <div class="nav-group">
-        <a class="nav-head" href="/tu-dong-tra-loi" data-action="autoreply-mgmt" style="text-decoration:none;color:inherit;display:flex">
-          <i data-lucide="bot-message-square"></i><span class="nav-lb">Tự động trả lời</span>
-        </a>
-      </div>
-      <div class="nav-group">
         <a class="nav-head" href="/backup-ban-be" data-action="backup" style="text-decoration:none;color:inherit;display:flex">
           <i data-lucide="cloud-download"></i><span class="nav-lb">Backup bạn bè</span>
+        </a>
+      </div>
+      <div class="nav-group" data-feature="rhino-auto-report">
+        <a class="nav-head" href="/tien-ich/gui-bao-cao-tu-dong" data-action="rhino-auto-report" style="text-decoration:none;color:inherit;display:flex">
+          <i data-lucide="send-horizontal"></i><span class="nav-lb">Gửi báo cáo tự động</span>
         </a>
       </div>
     </div>
@@ -103,6 +103,9 @@
       <div class="nav-group">
         <a class="nav-head" href="/cai-dat" data-action="settings" style="text-decoration:none;color:inherit;display:flex">
           <i data-lucide="settings"></i><span class="nav-lb">Cài đặt</span>
+        </a>
+        <a class="nav-head" href="https://ai.hc-agency.online/license-api/admin" target="_blank" rel="noopener" style="text-decoration:none;color:inherit;display:flex">
+          <i data-lucide="key-round"></i><span class="nav-lb">Tạo key license</span>
         </a>
       </div>
     </div>
@@ -128,6 +131,9 @@
       <i data-lucide="calendar-clock"></i><span id="licenseExpiryText"></span>
     </div>
     <div class="tb-divider"></div>
+    <button class="tb-btn" id="soundToggleBtn" title="Tắt âm thanh thông báo (tất cả)">
+      <i data-lucide="volume-2"></i>
+    </button>
     <button class="tb-btn" id="themeToggleBtn" title="Chuyển light/dark">
       <i data-lucide="sun"></i>
     </button>
@@ -158,20 +164,30 @@
   </div>
 
   <div class="leftnav" style="position:relative">
-    <button class="filter-btn" id="filterBtn">
-      <i data-lucide="sliders-horizontal"></i>
-      <span id="filterBtnLabel">Tất cả</span>
-      <span id="filterBtnCount" class="filter-count hidden">0</span>
-      <i data-lucide="chevron-down" class="filter-caret"></i>
-    </button>
+    <div class="filter-topline">
+      <button class="filter-btn" id="filterBtn">
+        <i data-lucide="sliders-horizontal"></i>
+        <span id="filterBtnLabel">Tất cả</span>
+        <span id="filterBtnCount" class="filter-count hidden">0</span>
+        <i data-lucide="chevron-down" class="filter-caret"></i>
+      </button>
+      <div class="filter-status-quick" id="filterStatusQuick" aria-label="Lọc nhanh theo loại hội thoại">
+        <button type="button" class="status-quick-chip" data-status="user" aria-pressed="false">
+          <i data-lucide="user-round"></i><span>Cá nhân</span><span class="status-quick-count" data-status-count="user">0</span>
+        </button>
+        <button type="button" class="status-quick-chip" data-status="group" aria-pressed="false">
+          <i data-lucide="users-round"></i><span>Nhóm</span><span class="status-quick-count" data-status-count="group">0</span>
+        </button>
+      </div>
+    </div>
     <div class="filter-quick-labels hidden" id="filterQuickLabels" aria-label="Lọc nhanh theo nhãn"></div>
     <div class="filter-popup hidden" id="filterPopup">
       <div class="filter-section">
         <div class="filter-section-label">Theo trạng thái</div>
         <label class="filter-radio"><input type="radio" name="thFilterStatus" value="all" checked><span>Tất cả</span><span class="filter-cnt" data-cnt="all"></span></label>
         <label class="filter-radio"><input type="radio" name="thFilterStatus" value="unread"><span>Chưa đọc</span><span class="filter-cnt" data-cnt="unread"></span></label>
-        <label class="filter-radio"><input type="radio" name="thFilterStatus" value="user"><span>Chỉ bạn bè</span><span class="filter-cnt" data-cnt="user"></span></label>
-        <label class="filter-radio"><input type="radio" name="thFilterStatus" value="group"><span>Chỉ nhóm</span><span class="filter-cnt" data-cnt="group"></span></label>
+        <label class="filter-radio"><input type="radio" name="thFilterStatus" value="user"><span>Cá nhân</span><span class="filter-cnt" data-cnt="user"></span></label>
+        <label class="filter-radio"><input type="radio" name="thFilterStatus" value="group"><span>Nhóm</span><span class="filter-cnt" data-cnt="group"></span></label>
       </div>
       <div class="filter-section">
         <div class="filter-section-label">Theo nhãn</div>
@@ -254,7 +270,6 @@
           </div>
         </div>
         <div class="chat-actions">
-          <button class="icon-btn" id="fpAiBtn" title="AI gợi ý reply"><i data-lucide="sparkles"></i></button>
           <button class="icon-btn" id="fpSearchInChatBtn" title="Tìm trong hội thoại"><i data-lucide="search"></i></button>
           <button class="icon-btn" id="fpLabelBtn" title="Gắn nhãn"><i data-lucide="tag"></i></button>
           <button class="icon-btn" id="fpMarkResolvedBtn" title="Đánh dấu giải quyết"><i data-lucide="check-circle"></i></button>
@@ -315,20 +330,8 @@
         <button class="btn-ghost block" id="fpInfoEditLabelsBtn" style="margin-top:8px"><i data-lucide="tag"></i> Sửa nhãn</button>
       </div>
       <div class="right-section">
-        <h3>AI tự động</h3>
-        <label class="ar-toggle" style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="fpAutoReplyEnabled" />
-          <span class="ar-switch"></span>
-          <span class="ar-toggle-label">
-            <span style="font-weight:600;font-size:13px">AI tự động trả lời</span>
-            <span id="fpAutoReplyStatus" class="ar-status" style="display:block;font-size:11px;color:var(--muted-foreground)">Đang tắt</span>
-          </span>
-        </label>
-      </div>
-      <div class="right-section">
         <h3>Hành động</h3>
         <button class="btn-ghost block" id="fpInfoScheduleBtn">⏰ Hẹn giờ gửi</button>
-        <button class="btn-ghost block" id="fpInfoClearAiBtn" style="margin-top:6px">🗑️ Xoá lịch sử AI</button>
         <button class="btn-ghost block" id="fpInfoDisconnectBtn" style="margin-top:6px;color:var(--destructive)"><i data-lucide="power-off"></i> Ngắt Fanpage</button>
       </div>
       <div class="right-section">
@@ -615,17 +618,9 @@
               <option value="haiku">Haiku — nhanh và rẻ</option>
             </optgroup>
             <optgroup label="OpenAI GPT">
-              <option value="gpt-5.5">GPT-5.5 — flagship, suy luận sâu nhất</option>
-              <option value="gpt-5.5-pro">GPT-5.5 Pro — bản nâng cao</option>
-              <option value="gpt-5.4">GPT-5.4 — cân bằng</option>
               <option value="gpt-5.4-mini">GPT-5.4 mini — nhanh, rẻ, khuyên dùng cho auto-reply</option>
+              <option value="gpt-5.5">GPT-5.5 — flagship, suy luận sâu nhất</option>
               <option value="gpt-5.4-nano">GPT-5.4 nano — rẻ nhất, throughput cao</option>
-              <option value="gpt-4.1">GPT-4.1 — tốt cho tool calling</option>
-            </optgroup>
-            <optgroup label="ChatGPT OAuth / Codex">
-              <option value="gpt-5.3-codex">GPT-5.3 Codex — coding và agent</option>
-              <option value="gpt-5.3-codex-spark">GPT-5.3 Codex Spark — nhanh</option>
-              <option value="gpt-5.2-codex">GPT-5.2 Codex — ổn định</option>
             </optgroup>
             <optgroup label="Local LLM (Ollama)">
               <option value="qwen3:4b-q4_K_M">Qwen3 4B Q4_K_M — local, nhẹ và nhanh</option>
@@ -853,6 +848,105 @@
   </div>
 </section>
 
+<section id="pageRhinoAutoReport" class="page-view hidden" data-feature="rhino-auto-report">
+  <header class="page-head">
+    <div class="page-title"><i data-lucide="send-horizontal"></i><h1>Gửi báo cáo tự động</h1></div>
+    <div class="page-actions">
+      <button class="btn-ghost" id="rarRefreshBtn"><i data-lucide="refresh-cw"></i> Tải lại</button>
+      <button class="btn-primary" id="rarSaveBtn"><i data-lucide="save"></i> Lưu cấu hình</button>
+    </div>
+  </header>
+  <div class="page-body rhino-report-body">
+    <div class="page-col">
+      <div class="page-card">
+        <h3>Nhóm Rhino</h3>
+        <div class="field">
+          <label>Tài khoản Zalo gửi báo cáo</label>
+          <select id="rarOwnId"></select>
+        </div>
+        <div class="field">
+          <label>Nhóm nhận báo cáo</label>
+          <div class="settings-row">
+            <select id="rarThreadId"></select>
+            <button class="btn-ghost" id="rarLoadGroupsBtn" type="button"><i data-lucide="refresh-cw"></i> Tải nhóm</button>
+          </div>
+          <div class="hint">Chọn nhóm “Rhino Đế Vương - QL - BC Marketing/Telesale” sau khi đồng bộ nhóm Zalo.</div>
+        </div>
+        <div class="field">
+          <label>Nhóm nhận lead RHINO</label>
+          <select id="rarLeadThreadId"></select>
+          <div class="hint">Lead mới có SĐT sẽ gửi vào nhóm này. Có thể chọn khác nhóm nhận báo cáo.</div>
+        </div>
+        <div class="field-grid-2">
+          <div class="field">
+            <label>Rhino Dashboard</label>
+            <input type="text" id="rarBaseUrl" placeholder="https://rhino.com.vn" />
+          </div>
+          <div class="field">
+            <label>Token bot</label>
+            <input type="password" id="rarBotToken" placeholder="Đang dùng token đã lưu" autocomplete="off" />
+          </div>
+        </div>
+        <div class="rar-toggle-row">
+          <label><input type="checkbox" id="rarEnabled" /> Bật tự động gửi báo cáo</label>
+          <label><input type="checkbox" id="rarLeadNotifyEnabled" /> Báo lead RHINO vào nhóm</label>
+          <label><input type="checkbox" id="rarIncludeLink" /> Gửi kèm link báo cáo</label>
+        </div>
+        <div id="rarStatus" class="status-line"></div>
+      </div>
+
+      <div class="page-card">
+        <h3>Lịch gửi Zalo Agent</h3>
+        <div class="settings-sub" style="margin-bottom:12px">Rhino chốt số liệu tại 09:00, 11:40, 17:20, 22:00. Zalo Agent gửi vào nhóm sau mỗi mốc 3 phút.</div>
+        <div class="rar-schedule-grid">
+          <label><span>Báo cáo 09h00</span><input type="time" id="rarSend0900" /></label>
+          <label><span>Báo cáo 11h40</span><input type="time" id="rarSend1140" /></label>
+          <label><span>Báo cáo 17h20</span><input type="time" id="rarSend1720" /></label>
+          <label><span>Báo cáo 22h00</span><input type="time" id="rarSend2150" /></label>
+        </div>
+        <div class="field" style="margin-top:14px">
+          <label>Cửa sổ gửi sau mốc giờ</label>
+          <input type="number" id="rarGraceMinutes" min="1" max="180" />
+          <div class="hint">Ví dụ 30 phút: app chỉ tự gửi trong 30 phút sau từng mốc để tránh gửi muộn.</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="page-col">
+      <div class="page-card">
+        <h3>Gửi thử báo cáo</h3>
+        <div class="field-grid-2">
+          <div class="field">
+            <label>Ngày báo cáo</label>
+            <input type="date" id="rarDate" />
+          </div>
+          <div class="field">
+            <label>Mốc báo cáo</label>
+            <select id="rarFrameKey">
+              <option value="f0900">09h00</option>
+              <option value="f1140">11h40</option>
+              <option value="f1720">17h20</option>
+              <option value="f2150">22h00</option>
+            </select>
+          </div>
+        </div>
+        <div class="settings-row">
+          <button class="btn-ghost" id="rarPreviewBtn" type="button"><i data-lucide="eye"></i> Xem nội dung</button>
+          <button class="btn-primary" id="rarTestSendBtn" type="button"><i data-lucide="send"></i> Gửi test vào nhóm</button>
+          <button class="btn-ghost" id="rarSendNowBtn" type="button"><i data-lucide="alarm-clock-check"></i> Gửi mốc này</button>
+          <button class="btn-ghost" id="rarLeadTestBtn" type="button"><i data-lucide="message-circle"></i> Test lead</button>
+        </div>
+        <pre id="rarPreview" class="rar-preview">Chọn mốc rồi bấm “Xem nội dung”.</pre>
+      </div>
+
+      <div class="page-card">
+        <h3>Lịch sử gửi gần nhất</h3>
+        <div id="rarLogList" class="rar-log-list"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section id="pageInvites" class="page-view hidden">
   <header class="page-head">
     <div class="page-title"><i data-lucide="inbox"></i><h1>Danh sách lời mời kết bạn</h1></div>
@@ -875,175 +969,6 @@
   </div>
 </section>
 
-<section id="pageAutoReply" class="page-view hidden">
-  <header class="page-head">
-    <div class="page-title"><i data-lucide="bot-message-square"></i><h1>Tự động trả lời</h1></div>
-    <div class="page-actions">
-      <label class="ar-toggle" style="margin-right:8px" title="Bật/tắt AI cho TẤT CẢ hội thoại đã cấu hình">
-        <input type="checkbox" id="arMasterEnabled" />
-        <span class="ar-switch"></span>
-        <span class="ar-toggle-label" id="arMasterLabel">Bật AI toàn bộ</span>
-      </label>
-      <button class="btn-ghost" id="arRefreshBtn"><i data-lucide="refresh-cw"></i> Làm mới</button>
-    </div>
-  </header>
-  <div class="page-body-list settings-body">
-    <div class="page-card settings-card">
-      <div class="settings-card-head">
-        <div>
-          <h3><i data-lucide="sliders-horizontal"></i> Cấu hình mặc định toàn hệ thống</h3>
-          <div class="settings-sub">Áp dụng cho mọi hội thoại mới chưa có cài đặt riêng. Sửa hội thoại cụ thể vẫn ưu tiên cài đặt riêng.</div>
-        </div>
-        <span id="arDefaultsStatus" class="hint" style="font-size:12px"></span>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:14px;padding-top:8px">
-        <div>
-          <label style="display:block;margin-bottom:6px">Chế độ mặc định</label>
-          <div style="display:flex;gap:14px;flex-wrap:wrap">
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="radio" name="arDefMode" value="ai" /> AI tạo (khuyên dùng)</label>
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="radio" name="arDefMode" value="static" /> Câu cố định</label>
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="radio" name="arDefMode" value="keyword" /> Theo từ khoá</label>
-          </div>
-        </div>
-
-        <div id="arDefStaticBox" class="hidden">
-          <label>Câu trả lời cố định mặc định</label>
-          <textarea id="arDefStaticReply" rows="2" placeholder="VD: Bên mình sẽ phản hồi sau ít phút nha."></textarea>
-        </div>
-
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <div>
-            <label>Delay trước khi gửi (giây)</label>
-            <div style="display:flex;gap:6px;align-items:center">
-              <input type="number" id="arDefDelayMin" min="0" value="15" style="width:70px" />
-              <span class="hint">đến</span>
-              <input type="number" id="arDefDelayMax" min="0" value="35" style="width:70px" />
-            </div>
-          </div>
-          <div>
-            <label>Tối đa reply/giờ</label>
-            <input type="number" id="arDefMaxPerHour" min="1" value="6" />
-          </div>
-        </div>
-
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <div>
-            <label>Giờ bắt đầu</label>
-            <input type="time" id="arDefWorkStart" value="00:00" />
-          </div>
-          <div>
-            <label>Giờ kết thúc</label>
-            <input type="time" id="arDefWorkEnd" value="23:59" />
-          </div>
-        </div>
-
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-          <div>
-            <label>Tạm dừng sau khi gửi tay (phút)</label>
-            <input type="number" id="arDefCooldown" min="0" value="10" />
-          </div>
-          <div>
-            <label>Chỉ trả lời N tin đầu (0 = trả lời mọi tin)</label>
-            <input type="number" id="arDefFirstN" min="0" max="100" value="3" />
-          </div>
-        </div>
-
-        <div class="ar-stranger-card">
-          <div class="ar-stranger-icon"><i data-lucide="shield-check"></i></div>
-          <div class="ar-stranger-text">
-            <div class="ar-stranger-title">Mặc định cho hội thoại nhóm</div>
-            <div class="ar-stranger-desc">Áp dụng khi bật/cấu hình nhóm mới. Có thể chọn @mention, whitelist user, hoặc reply toàn bộ tin nhắn trong nhóm.</div>
-            <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
-              <input type="checkbox" id="arDefReplyAllGroup" />
-              Reply toàn bộ tin nhắn trong nhóm
-            </label>
-            <div class="hint">Chế độ mạnh: AI sẽ xét mọi tin nhắn trong nhóm đã bật, không cần @mention/whitelist.</div>
-            <label style="display:flex;align-items:center;gap:8px;margin-top:10px;cursor:pointer">
-              <input type="checkbox" id="arDefOnlyMention" />
-              Chỉ reply khi bị @mention
-            </label>
-            <div style="margin-top:10px">
-              <label>Whitelist user mặc định cho nhóm (mỗi userId 1 dòng)</label>
-              <textarea id="arDefAllowedUsers" rows="3" placeholder="VD:&#10;123456789&#10;987654321"></textarea>
-              <div class="hint">Nếu nhập danh sách, AI chỉ reply tin từ các userId này trong nhóm.</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="ar-stranger-card">
-          <div class="ar-stranger-icon"><i data-lucide="user-plus"></i></div>
-          <div class="ar-stranger-text">
-            <div class="ar-stranger-title">Tự động bật AI khi khách lạ nhắn riêng</div>
-            <div class="ar-stranger-desc">Chỉ áp dụng hội thoại cá nhân mới chưa từng kết bạn. Nhóm không bao giờ tự bật AI; quản trị viên phải cấu hình riêng.</div>
-          </div>
-          <label class="switch ar-stranger-switch"><input type="checkbox" id="arDefStranger" /><span></span></label>
-        </div>
-
-        <div style="display:flex;justify-content:flex-end;gap:8px;border-top:1px solid var(--border);padding-top:12px">
-          <button type="button" class="btn-ghost" id="arDefResetBtn"><i data-lucide="rotate-ccw"></i> Khôi phục mặc định</button>
-          <button type="button" class="btn-primary" id="arDefSaveBtn"><i data-lucide="save"></i> Lưu cấu hình chung</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="page-card settings-card">
-      <div class="settings-card-head">
-        <div>
-          <h3><i data-lucide="tag"></i> Áp dụng AI theo nhãn khách hàng</h3>
-          <div class="settings-sub">Chọn các nhãn được AI tự động trả lời. Để trống = áp cho mọi hội thoại đã bật; riêng nhóm cần @mention, whitelist người gửi, hoặc reply toàn bộ.</div>
-        </div>
-        <span id="arLabelFilterStatus" class="hint" style="font-size:12px"></span>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:14px;padding-top:8px">
-        <div>
-          <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:500">Nhãn được AI rep (whitelist)</label>
-          <div id="arRequireLabelsBox" class="ar-label-picker"></div>
-          <div class="hint" style="font-size:11px;margin-top:6px">Chọn nhiều nhãn: hội thoại gắn 1 trong các nhãn này mới được AI rep.</div>
-        </div>
-        <div>
-          <label style="display:block;margin-bottom:6px;font-size:13px;font-weight:500">Tự động gán nhãn cho khách mới</label>
-          <select id="arStrangerLabelSelect">
-            <option value="">— Không gán nhãn —</option>
-          </select>
-          <div class="hint" style="font-size:11px;margin-top:6px">Khi khách lạ nhắn tin (chưa có thread) và toggle "Tự động bật AI" bên trên đang ON → tự gán nhãn này. Khách mới sẽ vào whitelist nhãn.</div>
-        </div>
-        <div style="display:flex;justify-content:flex-end;gap:8px;border-top:1px solid var(--border);padding-top:12px">
-          <button type="button" class="btn-primary" id="arLabelFilterSaveBtn"><i data-lucide="save"></i> Lưu bộ lọc nhãn</button>
-        </div>
-      </div>
-    </div>
-
-    <div class="page-card settings-card">
-      <div class="settings-card-head">
-        <div>
-          <h3><i data-lucide="list-checks"></i> Danh sách hội thoại đã cấu hình</h3>
-          <div class="settings-sub">Hiển thị các hội thoại đã có cấu hình AI riêng. Bấm vào từng hội thoại bên dưới để tuỳ chỉnh chế độ, delay, giờ làm việc... riêng cho hội thoại đó.</div>
-        </div>
-        <span id="arSummary" class="hint" style="font-size:12px"></span>
-      </div>
-      <div id="arBulkBar" class="ar-bulk-bar hidden">
-        <span id="arBulkCount">0 đã chọn</span>
-        <button class="btn-ghost" id="arBulkSelectAll"><i data-lucide="check-square"></i> Chọn tất cả</button>
-        <button class="btn-ghost" id="arBulkClear"><i data-lucide="x"></i> Bỏ chọn</button>
-        <button class="btn-ghost" id="arBulkEnable"><i data-lucide="toggle-right"></i> Bật AI</button>
-        <button class="btn-ghost" id="arBulkDisable"><i data-lucide="toggle-left"></i> Tắt AI</button>
-        <button class="btn-ghost danger" id="arBulkDelete"><i data-lucide="trash-2"></i> Xoá cấu hình đã chọn</button>
-      </div>
-      <div id="arThreadList"></div>
-    </div>
-
-    <div class="page-card settings-card">
-      <div class="settings-card-head">
-        <div>
-          <h3><i data-lucide="history"></i> Lịch sử reply gần đây</h3>
-          <div class="settings-sub">50 lượt AI tự động trả lời gần nhất</div>
-        </div>
-      </div>
-      <div id="arRecentLog"></div>
-    </div>
-  </div>
-</section>
-
 <main id="chatMain">
   <header id="chatHeader" class="hidden">
     <div class="avatar lg" id="chHeadAvatar"></div>
@@ -1058,8 +983,9 @@
         <button class="icon-btn" id="inChatSearchClose" title="Đóng"><i data-lucide="x"></i></button>
       </div>
       <button class="icon-btn" id="searchInChat" title="Tìm trong tin nhắn"><i data-lucide="search"></i></button>
-      <button class="icon-btn" id="aiAdvisorBtn" title="AI Cố vấn chốt sale"><i data-lucide="sparkles"></i></button>
+      <button class="icon-btn" id="muteThreadBtn" title="Tắt tiếng hội thoại này"><i data-lucide="bell"></i></button>
       <button class="icon-btn" id="labelBtn" title="Gắn nhãn"><i data-lucide="tag"></i></button>
+      <button class="icon-btn" id="salesAdvisorBtn" title="Cố vấn gợi ý chốt sale"><i data-lucide="sparkles"></i></button>
       <button class="icon-btn" id="deleteChatBtn" title="Xoá toàn bộ hội thoại (phía mình)"><i data-lucide="trash-2"></i></button>
       <button class="icon-btn" id="toggleRightPanel" title="Thông tin"><i data-lucide="info"></i></button>
     </div>
@@ -1103,67 +1029,39 @@
   </footer>
 </main>
 
-<aside id="aiPanel" class="hidden">
-  <div class="ai-head">
-    <div class="ai-head-title">
-      <i data-lucide="sparkles" class="ai-head-icon"></i>
-      <div class="ai-head-text">
-        <b>AI Cố vấn chốt sale</b>
-        <span class="ai-head-ctx" id="aiCtx">Mở 1 hội thoại để AI có bối cảnh.</span>
-      </div>
-    </div>
-    <div class="ai-head-actions">
-      <button class="icon-btn" id="aiClearBtn" title="Xoá lịch sử AI của hội thoại này"><i data-lucide="eraser"></i></button>
-      <button class="icon-btn" id="aiClose" title="Đóng"><i data-lucide="x"></i></button>
-    </div>
-  </div>
-
-  <div class="ai-autoreply-bar">
-    <label class="ar-toggle ar-toggle-compact">
-      <input type="checkbox" id="rpAutoReplyEnabled" />
-      <span class="ar-switch"></span>
-    </label>
-    <div class="ar-bar-text">
-      <span class="ar-bar-title">AI tự động trả lời</span>
-      <span id="rpAutoReplyStatus" class="ar-bar-status">Đang tắt</span>
-    </div>
-    <button class="icon-btn ar-bar-btn" id="rpAutoReplyTestBtn" title="Test thử AI sẽ trả lời gì cho tin gần nhất"><i data-lucide="flask-conical"></i></button>
-    <button class="icon-btn ar-bar-btn" id="rpAutoReplyConfigBtn" title="Cài đặt chi tiết"><i data-lucide="settings-2"></i></button>
-  </div>
-  <div id="rpAutoReplyInfo" class="ar-info"></div>
-  <div id="rpAutoReplyTestResult" class="ar-test-result hidden"></div>
-  <details class="ar-recent" id="rpAutoReplyRecent" hidden>
-    <summary>Xem reply gần đây trong hội thoại này</summary>
-    <div id="rpAutoReplyLog" class="ar-recent-list"></div>
-  </details>
-
-  <div class="ai-quick-grid">
-    <button class="ai-quick" data-prompt="Phân tích lead này dựa trên hành vi cụ thể trong chat (không dùng template): họ đang ở giai đoạn nào, nỗi đau / nhu cầu thật của họ là gì (đọc giữa các dòng, không lặp lại lời họ nói), và 2-3 cách tiếp cận khác nhau mà team có thể chọn. Mỗi cách tiếp cận có rủi ro / lợi ích riêng — phân tích trade-off, đừng chỉ liệt kê.">
-      <i data-lucide="user-search"></i><span>Phân tích lead</span>
-    </button>
-    <button class="ai-quick" data-prompt="Đề xuất 3 câu reply ngắn cho khách dựa trên BỐI CẢNH CỤ THỂ của hội thoại này. Đánh số 1/ 2/ 3/. Mỗi câu phải dùng MỘT ANGLE / CÁCH TIẾP CẬN KHÁC NHAU (vd: đồng cảm với pain cụ thể của khách, hỏi qualify sâu hơn, đưa social proof / case thực tế, kể mini-story liên quan, tạo urgency mềm, neo giá trị, đánh vào FOMO, hoặc ngược lại — chậm rãi đặt câu hỏi mở để khách tự nói). KHÔNG dùng 3 tone cố định 'chuyên nghiệp/thân thiện/khan hiếm'. Tự chọn 3 angle phù hợp NHẤT với khách này, giải thích ngắn vì sao chọn angle đó.">
-      <i data-lucide="messages-square"></i><span>Gợi ý 3 reply</span>
-    </button>
-    <button class="ai-quick" data-prompt="Viết kịch bản chốt sale cá nhân hoá cho lead này dựa trên đặc điểm cụ thể của họ trong chat. Chọn công thức phù hợp (AIDA, PAS, BAB, FAB, hoặc tự design) — giải thích vì sao chọn công thức đó cho khách này. Kịch bản phải có ít nhất 3 bước, mỗi bước có câu mẫu cụ thể có thể copy gửi ngay. Không generic — phải reference cụ thể những gì khách đã nói.">
-      <i data-lucide="target"></i><span>Kịch bản chốt</span>
-    </button>
-    <button class="ai-quick" data-prompt="Dự đoán 2-3 phản đối CỤ THỂ mà lead này có thể đưa ra (dựa trên ngữ cảnh + ngành / hoàn cảnh của khách, không chỉ phản đối generic). Với mỗi phản đối: viết câu mẫu khách có thể nói + cách trả lời mềm + cảnh báo nếu trả lời sai hướng nào. Ưu tiên phản đối khó nhất.">
-      <i data-lucide="shield-alert"></i><span>Xử lý phản đối</span>
-    </button>
-  </div>
-
-  <div class="ai-log" id="aiLog"></div>
-  <div class="ai-input">
-    <textarea id="aiInput" rows="1" placeholder="Hỏi AI về khách này..."></textarea>
-    <button class="btn-primary" id="aiSendBtn" title="Gửi (Enter)"><i data-lucide="send-horizontal"></i></button>
-  </div>
-</aside>
-
 <aside id="rightbar" class="hidden">
   <div class="right-head">
     <div class="avatar xl" id="rpAvatar"></div>
     <div class="rp-name" id="rpName">—</div>
     <div class="rp-id" id="rpId">—</div>
+  </div>
+  <div class="right-section advisor-section" id="salesAdvisorSection">
+    <div class="advisor-head">
+      <h3>Cố vấn chốt sale</h3>
+      <label class="advisor-switch" title="Bật/tắt cố vấn">
+        <input type="checkbox" id="salesAdvisorToggle" />
+        <span></span>
+      </label>
+    </div>
+    <div class="advisor-status" id="salesAdvisorStatus">Đang tắt</div>
+    <div class="advisor-suggestions" id="salesAdvisorSuggestions"></div>
+    <button class="btn-ghost block" id="salesAdvisorRefresh"><i data-lucide="refresh-cw"></i> Gợi ý lại</button>
+    <div class="advisor-ask">
+      <div class="advisor-ask-head">
+        <span>Hỏi cố vấn AI</span>
+        <span id="salesAdvisorAskState"></span>
+      </div>
+      <div class="advisor-ask-log" id="salesAdvisorAskLog"></div>
+      <div class="advisor-ask-chips">
+        <button type="button" data-advisor-prompt="Tôi muốn chốt thêm sản phẩm nữa thì nói sao?">Chốt thêm SP</button>
+        <button type="button" data-advisor-prompt="Viết mềm hơn, ít ép mua hơn">Mềm hơn</button>
+        <button type="button" data-advisor-prompt="Gợi ý câu xử lý khi khách nói để suy nghĩ thêm">Xử lý do dự</button>
+      </div>
+      <form class="advisor-ask-form" id="salesAdvisorAskForm">
+        <input type="text" id="salesAdvisorAskInput" placeholder="Hỏi AI về cách chốt khách này..." autocomplete="off" />
+        <button type="submit" class="btn-primary"><i data-lucide="send-horizontal"></i></button>
+      </form>
+    </div>
   </div>
   <div class="right-section">
     <h3>Thẻ phân loại</h3>
@@ -1250,25 +1148,6 @@
       <button class="btn-primary" id="tplAddBtn">+ Thêm template</button>
       <h3 style="margin-top:14px">Danh sách template</h3>
       <div id="tplList"></div>
-    </div>
-  </div>
-
-  <div class="modal hidden" id="modalAutoreply">
-    <div class="modal-head"><h2>Trả lời tự động</h2><button class="close-btn" data-close="modalAutoreply">×</button></div>
-    <div class="modal-body">
-      <label>Từ khoá (tin chứa từ này sẽ được trả lời)</label>
-      <input type="text" id="arKeyword" placeholder="VD: giá, bao nhiêu, ship" />
-      <label>Nội dung trả lời</label>
-      <textarea id="arResponse" rows="3"></textarea>
-      <label>Phạm vi</label>
-      <select id="arScope">
-        <option value="all">Tất cả</option>
-        <option value="user">Chỉ tin nhắn cá nhân</option>
-        <option value="group">Chỉ trong nhóm</option>
-      </select>
-      <button class="btn-primary" id="arAddBtn">+ Thêm quy tắc</button>
-      <h3 style="margin-top:14px">Quy tắc đang chạy</h3>
-      <div id="arList"></div>
     </div>
   </div>
 
@@ -1425,6 +1304,27 @@
         <div class="hint" style="font-size:12px;margin-top:10px;line-height:1.5">
           Lưu ý: nếu app Meta chưa Live hoặc chưa được duyệt quyền <code>pages_messaging</code>, Page vẫn chỉ nhắn được với admin/developer/tester.
         </div>
+        <details id="fpAppConfigBox" style="margin-top:14px;border:1px solid var(--border);border-radius:6px;padding:10px">
+          <summary style="font-size:12px;cursor:pointer;color:var(--muted-foreground);font-weight:600">⚙️ Cấu hình Meta App (admin — làm 1 lần)</summary>
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px">
+            <div class="field">
+              <label style="font-weight:600;font-size:11px">App ID</label>
+              <input id="fpAppId" type="text" placeholder="VD: 1234567890123456" style="font-family:monospace;font-size:12px" />
+            </div>
+            <div class="field">
+              <label style="font-weight:600;font-size:11px">App Secret</label>
+              <input id="fpAppSecret" type="password" placeholder="Nhập App Secret" style="font-family:monospace;font-size:12px" />
+            </div>
+            <div class="field">
+              <label style="font-weight:600;font-size:11px">Redirect URI <span class="hint" style="font-weight:400">(dán vào Meta → Facebook Login → Valid OAuth Redirect URIs)</span></label>
+              <input id="fpRedirectUri" type="text" readonly onclick="this.select()" style="font-family:monospace;font-size:11px;background:var(--accent)" />
+            </div>
+            <button class="btn-ghost block" id="fpSaveAppConfigBtn" style="font-size:12px">
+              <i data-lucide="save"></i> Lưu cấu hình
+            </button>
+            <div id="fpAppConfigStatus" class="status-line" style="font-size:11px"></div>
+          </div>
+        </details>
         <details style="margin-top:14px">
           <summary style="font-size:12px;cursor:pointer;color:var(--muted-foreground)">Kết nối bằng token thủ công (dự phòng)</summary>
           <div id="fpConnToken" class="fp-conn-pane" style="margin-top:10px;padding:10px;background:var(--accent);border-radius:6px">
@@ -1466,105 +1366,12 @@
     <div class="modal-body" style="display:flex;flex-direction:column;gap:10px">
       <div style="display:flex;gap:6px;align-items:center">
         <label style="font-size:12px;font-weight:600;margin:0">Mode:</label>
-        <button class="btn-ghost" data-prev-mode="full" style="font-size:12px;padding:4px 10px">FULL (AI Cố vấn)</button>
-        <button class="btn-ghost" data-prev-mode="short" style="font-size:12px;padding:4px 10px">SHORT (Auto-reply)</button>
+        <button class="btn-ghost" data-prev-mode="full" style="font-size:12px;padding:4px 10px">FULL</button>
+        <button class="btn-ghost" data-prev-mode="short" style="font-size:12px;padding:4px 10px">SHORT</button>
         <span id="stPromptPreviewLength" class="hint" style="font-size:11px;margin-left:auto"></span>
       </div>
       <textarea id="stPromptPreviewText" rows="22" readonly style="font-size:11.5px;font-family:ui-monospace,Menlo,monospace;line-height:1.5;background:var(--accent)"></textarea>
       <div class="hint" style="font-size:11px">Đây là chính xác text AI nhận vào system prompt mỗi lần bạn gọi. Knowledge Base lấy realtime từ Sản phẩm.</div>
-    </div>
-  </div>
-
-  <div class="modal hidden" id="modalAutoReply" style="max-width:560px">
-    <div class="modal-head">
-      <h2>Cài đặt tự động trả lời</h2>
-      <button class="close-btn" data-close="modalAutoReply">×</button>
-    </div>
-    <div class="modal-body" style="display:flex;flex-direction:column;gap:14px">
-      <div id="arThreadName" class="hint" style="font-size:12px"></div>
-
-      <label class="ar-toggle">
-        <input type="checkbox" id="arEnabled" />
-        <span class="ar-switch"></span>
-        <span class="ar-toggle-label">Bật tự động trả lời cho hội thoại này</span>
-      </label>
-
-      <div>
-        <label style="display:block;margin-bottom:6px">Chế độ trả lời</label>
-        <div style="display:flex;gap:14px;flex-wrap:wrap">
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;margin:0"><input type="radio" name="arMode" value="ai" /> AI tạo (khuyên dùng)</label>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;margin:0"><input type="radio" name="arMode" value="static" /> Câu cố định</label>
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;white-space:nowrap;margin:0"><input type="radio" name="arMode" value="keyword" /> Theo từ khoá (rule cũ)</label>
-        </div>
-      </div>
-
-      <div id="arStaticBox" class="hidden">
-        <label>Nội dung trả lời cố định</label>
-        <textarea id="arStaticReply" rows="3" placeholder="VD: Bên mình đang bận, sẽ phản hồi sau ít phút nha."></textarea>
-      </div>
-
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-        <div>
-          <label>Delay trước khi gửi (giây)</label>
-          <div style="display:flex;gap:6px;align-items:center">
-            <input type="number" id="arDelayMin" min="0" value="3" style="width:70px" />
-            <span class="hint">đến</span>
-            <input type="number" id="arDelayMax" min="0" value="8" style="width:70px" />
-          </div>
-        </div>
-        <div>
-          <label>Tối đa reply/giờ</label>
-          <input type="number" id="arMaxPerHour" min="1" value="30" />
-        </div>
-      </div>
-
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
-        <div>
-          <label>Giờ bắt đầu</label>
-          <input type="time" id="arWorkStart" value="00:00" />
-        </div>
-        <div>
-          <label>Giờ kết thúc</label>
-          <input type="time" id="arWorkEnd" value="23:59" />
-        </div>
-      </div>
-
-      <div>
-        <label>Tạm dừng sau khi bạn vừa gửi tay (phút)</label>
-        <input type="number" id="arCooldown" min="0" value="10" />
-        <div class="hint">AI sẽ không cướp lượt nếu bạn vừa trả lời tay trong khoảng thời gian này.</div>
-      </div>
-
-      <div>
-        <label>Chỉ trả lời N tin đầu (0 = không giới hạn)</label>
-        <input type="number" id="arFirstN" min="0" max="100" value="3" />
-        <div class="hint">Khuyến nghị đặt 3 để AI tiếp nhận ban đầu, sau đó quản trị viên takeover.</div>
-      </div>
-
-      <div id="arGroupSettings" class="hidden" style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:10px">
-        <div style="font-weight:600;font-size:13px">Tuỳ chọn riêng cho nhóm</div>
-        <div class="hint" style="color:#b45309">Để bật AI trong nhóm, chọn @mention, whitelist user, hoặc chủ động bật reply toàn bộ tin nhắn.</div>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="arReplyAllGroup" /> Reply toàn bộ tin nhắn trong nhóm
-        </label>
-        <div class="hint">Khi bật tuỳ chọn này, AI sẽ bỏ qua @mention/whitelist và xử lý mọi tin trong nhóm.</div>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="arOnlyMention" /> Chỉ reply khi bị @mention
-        </label>
-        <div>
-          <label>Whitelist user (mỗi userId 1 dòng — để trống = mọi người)</label>
-          <textarea id="arAllowedUsers" rows="3" placeholder="VD:&#10;123456789&#10;987654321"></textarea>
-          <div class="hint">Khi có danh sách, AI chỉ reply khi tin từ các userId này.</div>
-        </div>
-      </div>
-
-      <div style="display:flex;gap:8px;justify-content:space-between;border-top:1px solid var(--border);padding-top:14px;margin-top:4px">
-        <button class="btn-ghost danger" id="arDeleteBtn"><i data-lucide="trash-2"></i> Xoá cài đặt</button>
-        <div style="display:flex;gap:8px">
-          <button class="btn-ghost" data-close="modalAutoReply">Huỷ</button>
-          <button class="btn-primary" id="arSaveBtn"><i data-lucide="save"></i> Lưu</button>
-        </div>
-      </div>
     </div>
   </div>
 

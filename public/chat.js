@@ -16,6 +16,17 @@ const state = {
   ws: null,
   replyTo: null,
   license: null,
+  appContext: {
+    desktopMode: false,
+    disabledFeatures: [],
+  },
+  notifySound: {
+    enabled: true,
+    ctx: null,
+    unlocked: false,
+    lastPlayedAt: 0,
+    mutedThreads: new Set(),  // threadId Zalo bị tắt tiếng riêng
+  },
 };
 const PAGE_SIZE = 50;
 const DEFAULT_ACCOUNT_PROXY = '1.2.3.4:8080';
@@ -34,12 +45,164 @@ function api(url, opts = {}) {
   });
 }
 
+async function loadAppContext() {
+  try {
+    const r = await fetch('/api/health').then(res => res.json());
+    state.appContext = {
+      desktopMode: !!r.desktopMode,
+      disabledFeatures: Array.isArray(r.disabledFeatures) ? r.disabledFeatures : [],
+    };
+  } catch {
+    state.appContext = { desktopMode: false, disabledFeatures: [] };
+  }
+}
+
+function isClientFeatureDisabled(feature) {
+  return !!state.appContext?.disabledFeatures?.includes(feature);
+}
+
+function applyFeatureFlags() {
+  const desktopMode = !!state.appContext?.desktopMode;
+  const rhinoReportDisabled = isClientFeatureDisabled('rhino-auto-report');
+  document.body.classList.toggle('desktop-mode', desktopMode);
+  document.body.classList.toggle('rhino-report-disabled', rhinoReportDisabled);
+  if (!rhinoReportDisabled) return;
+
+  document.querySelectorAll('[data-feature="rhino-auto-report"]').forEach(el => el.remove());
+  delete ROUTE_TO_ACTION['/tien-ich/gui-bao-cao-tu-dong'];
+  delete ACTION_TO_ROUTE['rhino-auto-report'];
+  delete PAGE_VIEW_ACTIONS['rhino-auto-report'];
+
+  if (location.pathname === '/tien-ich/gui-bao-cao-tu-dong') {
+    history.replaceState({}, '', '/chat');
+  }
+}
+
 function toast(msg, kind = 'info') {
   const el = document.createElement('div');
   el.className = 'toast ' + kind;
   el.textContent = msg;
   $('#toastWrap').appendChild(el);
   setTimeout(() => el.remove(), 3500);
+}
+
+function getNotifyAudioContext() {
+  if (!state.notifySound.enabled) return null;
+  if (!state.notifySound.ctx) {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    state.notifySound.ctx = new AudioCtx();
+  }
+  return state.notifySound.ctx;
+}
+
+function unlockNotificationSound() {
+  const ctx = getNotifyAudioContext();
+  if (!ctx) return;
+  Promise.resolve(ctx.resume?.()).catch(() => {}).finally(() => {
+    state.notifySound.unlocked = true;
+  });
+}
+
+function setupNotificationSoundUnlock() {
+  const unlock = () => {
+    unlockNotificationSound();
+    window.removeEventListener('pointerdown', unlock);
+    window.removeEventListener('keydown', unlock);
+    window.removeEventListener('touchstart', unlock);
+  };
+  window.addEventListener('pointerdown', unlock, { passive: true });
+  window.addEventListener('keydown', unlock);
+  window.addEventListener('touchstart', unlock, { passive: true });
+}
+
+// ═══ Tắt tiếng thông báo: chung (localStorage) + theo hội thoại ═══
+const NOTIF_SOUND_KEY = 'notif.sound.enabled';
+const NOTIF_MUTED_KEY = 'notif.muted.threads';
+
+function loadNotifPrefs() {
+  state.notifySound.enabled = localStorage.getItem(NOTIF_SOUND_KEY) !== '0';
+  try { state.notifySound.mutedThreads = new Set(JSON.parse(localStorage.getItem(NOTIF_MUTED_KEY) || '[]')); }
+  catch { state.notifySound.mutedThreads = new Set(); }
+}
+
+function isThreadMuted(threadId) {
+  return !!threadId && state.notifySound.mutedThreads.has(threadId);
+}
+
+function toggleGlobalSound() {
+  state.notifySound.enabled = !state.notifySound.enabled;
+  localStorage.setItem(NOTIF_SOUND_KEY, state.notifySound.enabled ? '1' : '0');
+  if (state.notifySound.enabled) unlockNotificationSound();
+  updateSoundButtons();
+  toast(state.notifySound.enabled ? '🔊 Đã bật âm thanh thông báo' : '🔇 Đã tắt âm thanh thông báo', 'info');
+}
+
+function toggleThreadMute() {
+  const ctx = getActiveChatContext();
+  if (!ctx) return toast('Mở 1 hội thoại trước', 'err');
+  const muted = state.notifySound.mutedThreads;
+  if (muted.has(ctx.threadId)) muted.delete(ctx.threadId);
+  else muted.add(ctx.threadId);
+  localStorage.setItem(NOTIF_MUTED_KEY, JSON.stringify([...muted]));
+  updateSoundButtons();
+  toast(muted.has(ctx.threadId) ? `🔕 Đã tắt tiếng "${ctx.name}"` : `🔔 Đã bật tiếng "${ctx.name}"`, 'info');
+}
+
+function updateSoundButtons() {
+  const gBtn = $('#soundToggleBtn');
+  if (gBtn) {
+    const on = state.notifySound.enabled;
+    gBtn.querySelector('i')?.setAttribute('data-lucide', on ? 'volume-2' : 'volume-x');
+    gBtn.title = on ? 'Tắt âm thanh thông báo (tất cả)' : 'Bật âm thanh thông báo (tất cả)';
+    gBtn.classList.toggle('muted-active', !on);
+  }
+  const tBtn = $('#muteThreadBtn');
+  if (tBtn) {
+    const ctx = getActiveChatContext();
+    const muted = ctx && isThreadMuted(ctx.threadId);
+    tBtn.querySelector('i')?.setAttribute('data-lucide', muted ? 'bell-off' : 'bell');
+    tBtn.title = muted ? 'Bật tiếng hội thoại này' : 'Tắt tiếng hội thoại này';
+    tBtn.classList.toggle('muted-active', !!muted);
+  }
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function playIncomingSound(threadId) {
+  if (!state.notifySound.enabled) return;
+  if (isThreadMuted(threadId)) return;
+  const now = Date.now();
+  if (now - state.notifySound.lastPlayedAt < 1200) return;
+  state.notifySound.lastPlayedAt = now;
+
+  const ctx = getNotifyAudioContext();
+  if (!ctx) return;
+  const run = () => {
+    const start = ctx.currentTime;
+    const notes = [
+      { f: 880, t: 0, d: 0.08, v: 0.13 },
+      { f: 1175, t: 0.1, d: 0.1, v: 0.16 },
+    ];
+    notes.forEach(note => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(note.f, start + note.t);
+      gain.gain.setValueAtTime(0.0001, start + note.t);
+      gain.gain.exponentialRampToValueAtTime(note.v, start + note.t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + note.t + note.d);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start + note.t);
+      osc.stop(start + note.t + note.d + 0.02);
+    });
+  };
+
+  if (ctx.state === 'suspended') {
+    ctx.resume().then(run).catch(() => {});
+  } else {
+    run();
+  }
 }
 
 function licenseMessage(status, fallback) {
@@ -286,6 +449,7 @@ async function selectAccount(ownId) {
   await loadTemplates();
   state.currentThread = null;
   state.pinnedMessages = [];
+  resetSalesAdvisorForThread(null);
   $('#chatHeader').classList.add('hidden');
   $('#chatFooter').classList.add('hidden');
   $('#messages').classList.add('hidden');
@@ -332,6 +496,15 @@ function setThreadLabelFilter(name, enabled) {
   renderThreads();
 }
 
+function setThreadStatusFilter(status) {
+  state.threadFilter.status = status || 'all';
+  document.querySelectorAll('input[name=thFilterStatus]').forEach(r => {
+    r.checked = r.value === state.threadFilter.status;
+  });
+  updateFilterBtnLabel();
+  renderThreads();
+}
+
 function renderQuickFilterLabels() {
   const box = $('#filterQuickLabels');
   if (!box) return;
@@ -354,13 +527,22 @@ function renderQuickFilterLabels() {
 
 function updateFilterBtnLabel() {
   const f = state.threadFilter;
-  const labelMap = { all: 'Tất cả', unread: 'Chưa đọc', user: 'Bạn bè', group: 'Nhóm' };
+  const labelMap = { all: 'Tất cả', unread: 'Chưa đọc', user: 'Cá nhân', group: 'Nhóm' };
   $('#filterBtnLabel').textContent = labelMap[f.status] || 'Tất cả';
   const c = f.labels.size;
   const badge = $('#filterBtnCount');
   if (c > 0) { badge.textContent = c; badge.classList.remove('hidden'); }
   else badge.classList.add('hidden');
+  updateQuickStatusFilters();
   updateFilterCounts();
+}
+
+function updateQuickStatusFilters() {
+  document.querySelectorAll('.status-quick-chip').forEach(btn => {
+    const active = state.threadFilter.status === btn.dataset.status;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
 }
 
 function updateFilterCounts() {
@@ -374,6 +556,8 @@ function updateFilterCounts() {
   const set = (k, n) => {
     const el = document.querySelector(`.filter-cnt[data-cnt="${k}"]`);
     if (el) el.textContent = n;
+    const quick = document.querySelector(`.status-quick-count[data-status-count="${k}"]`);
+    if (quick) quick.textContent = n;
   };
   set('all', all);
   set('unread', unread);
@@ -395,9 +579,14 @@ function initThreadFilter() {
   });
   document.querySelectorAll('input[name=thFilterStatus]').forEach(r => {
     r.onchange = () => {
-      state.threadFilter.status = r.value;
-      updateFilterBtnLabel();
-      renderThreads();
+      setThreadStatusFilter(r.value);
+    };
+  });
+  document.querySelectorAll('.status-quick-chip').forEach(chip => {
+    chip.onclick = (e) => {
+      e.stopPropagation();
+      pop.classList.add('hidden');
+      setThreadStatusFilter(chip.dataset.status);
     };
   });
   $('#manageLabelsBtn').onclick = () => {
@@ -405,6 +594,7 @@ function initThreadFilter() {
     openManageLabels();
   };
   loadLabels();
+  updateQuickStatusFilters();
   updateFilterCounts();
 }
 
@@ -509,6 +699,7 @@ async function syncThreadsNow(silent = false) {
 
 function renderThreads() {
   const list = $('#threadList');
+  updateFilterCounts && updateFilterCounts();
   const q = $('#searchInput').value.toLowerCase();
   const filter = state.threadFilter;
   const labelColor = (name) => {
@@ -553,13 +744,50 @@ function renderThreads() {
           </div>
           ${labels.length ? `<div class="thread-labels">${labels.map(l => `<span class="lb"><span class="lb-dot" style="background:${labelColor(l)}"></span>${escapeHtml(l)}</span>`).join('')}</div>` : ''}
         </div>
+        <button type="button" class="thread-tag-btn ${labels.length ? 'has-labels' : ''}" title="Gắn thẻ hội thoại" aria-label="Gắn thẻ hội thoại">
+          <i data-lucide="tag"></i>
+          ${labels.length ? `<span class="thread-tag-count">${labels.length}</span>` : ''}
+        </button>
       </div>`;
   }).join('');
   list.querySelectorAll('.thread-item').forEach(el => {
     el.onclick = () => openThread(el.dataset.id, parseInt(el.dataset.type));
     el.oncontextmenu = (e) => { e.preventDefault(); openThreadContextMenu(e, el.dataset.id, parseInt(el.dataset.type)); };
+    const tagBtn = el.querySelector('.thread-tag-btn');
+    if (tagBtn) {
+      tagBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const t = state.threads.find(x => x.id === el.dataset.id);
+        if (t) openLabelPickerForThread(t, e, { anchorEl: tagBtn, compact: true });
+      };
+    }
   });
   if (window.lucide) window.lucide.createIcons();
+}
+
+function placeCtxMenu(menu, evt, opts = {}) {
+  const margin = 8;
+  const anchorEl = opts.anchorEl || null;
+  let x = evt?.clientX || margin;
+  let y = evt?.clientY || margin;
+
+  if (anchorEl) {
+    const anchorRect = anchorEl.getBoundingClientRect();
+    x = anchorRect.right + 8;
+    y = anchorRect.top - 4;
+  }
+
+  const rect = menu.getBoundingClientRect();
+  if (anchorEl && x + rect.width > window.innerWidth - margin) {
+    const anchorRect = anchorEl.getBoundingClientRect();
+    x = anchorRect.left - rect.width - 8;
+  }
+  if (x + rect.width > window.innerWidth - margin) x = window.innerWidth - rect.width - margin;
+  if (y + rect.height > window.innerHeight - margin) y = window.innerHeight - rect.height - margin;
+
+  menu.style.left = Math.max(margin, x) + 'px';
+  menu.style.top = Math.max(margin, y) + 'px';
 }
 
 function openThreadContextMenu(evt, threadId, threadType) {
@@ -578,12 +806,7 @@ function openThreadContextMenu(evt, threadId, threadType) {
   menu.innerHTML = items.map(it => `<div class="ctx-item${it.danger ? ' danger' : ''}" data-act="${it.act}"><i data-lucide="${it.icon}"></i>${it.label}</div>`).join('');
   document.body.appendChild(menu);
   if (window.lucide) window.lucide.createIcons();
-  const rect = menu.getBoundingClientRect();
-  let x = evt.clientX, y = evt.clientY;
-  if (x + rect.width > window.innerWidth) x = window.innerWidth - rect.width - 8;
-  if (y + rect.height > window.innerHeight) y = window.innerHeight - rect.height - 8;
-  menu.style.left = x + 'px';
-  menu.style.top = y + 'px';
+  placeCtxMenu(menu, evt);
   menu.querySelectorAll('.ctx-item').forEach(el => {
     el.onclick = async () => {
       const act = el.dataset.act;
@@ -615,6 +838,7 @@ function openThreadContextMenu(evt, threadId, threadType) {
           state.currentThread = null;
           state.messages = [];
           state.pinnedMessages = [];
+          resetSalesAdvisorForThread(null);
           renderMessages();
         }
         renderThreads();
@@ -625,7 +849,7 @@ function openThreadContextMenu(evt, threadId, threadType) {
   setTimeout(() => document.addEventListener('click', closeMsgContextMenu, { once: true }), 0);
 }
 
-function openLabelPickerForThread(t, evt) {
+function openLabelPickerForThread(t, evt, opts = {}) {
   closeMsgContextMenu();
   if (!state.labelsCache.length) {
     toast('Chưa có nhãn nào. Mở "Phân loại" → "Quản lý nhãn" để tạo.', 'info');
@@ -634,10 +858,10 @@ function openLabelPickerForThread(t, evt) {
   let existing = [];
   try { existing = t.labels ? JSON.parse(t.labels) : []; } catch {}
   const menu = document.createElement('div');
-  menu.className = 'ctx-menu label-picker';
+  menu.className = `ctx-menu label-picker${opts.compact ? ' compact-label-picker' : ''}`;
   menu.id = CTX_MENU_ID;
   menu.innerHTML = `
-    <div style="font-size:11px;font-weight:600;padding:6px 10px;color:var(--muted-foreground);text-transform:uppercase;letter-spacing:.06em">Gắn thẻ cho hội thoại</div>
+    <div class="label-picker-title">Gắn thẻ cho hội thoại</div>
     <div class="label-picker-list">
       ${state.labelsCache.map(lb => `
         <label class="filter-check" data-lb="${escapeHtml(lb.name)}">
@@ -649,12 +873,7 @@ function openLabelPickerForThread(t, evt) {
     </div>
   `;
   document.body.appendChild(menu);
-  const rect = menu.getBoundingClientRect();
-  let x = evt.clientX, y = evt.clientY;
-  if (x + rect.width > window.innerWidth) x = window.innerWidth - rect.width - 8;
-  if (y + rect.height > window.innerHeight) y = window.innerHeight - rect.height - 8;
-  menu.style.left = x + 'px';
-  menu.style.top = y + 'px';
+  placeCtxMenu(menu, evt, opts);
   menu.querySelectorAll('input[type=checkbox]').forEach(cb => {
     cb.onchange = async (e) => {
       e.stopPropagation();
@@ -697,12 +916,14 @@ async function openThread(threadId, threadType) {
   $('#chHeadSub').textContent = threadType === 1 ? 'Nhóm' : 'Cá nhân';
   $('#chHeadAvatar').textContent = avatarText(t.name);
   $('#chHeadAvatar').style.backgroundImage = t.avatar ? `url('${t.avatar}')` : '';
+  updateSoundButtons();  // cập nhật icon mute theo thread đang mở
   $('#rpAvatar').textContent = avatarText(t.name);
   $('#rpAvatar').style.backgroundImage = t.avatar ? `url('${t.avatar}')` : '';
   $('#rpName').textContent = t.name || '—';
   $('#rpId').textContent = t.id;
   renderLabels();
   loadAutoReplyPanel();
+  resetSalesAdvisorForThread(t.id);
   // Reload AI panel cho thread mới (nếu panel đang mở)
   if (document.body.classList.contains('ai-open')) {
     refreshAiContext();
@@ -1205,25 +1426,29 @@ let autoReplyCurrent = null;
 
 async function loadAutoReplyPanel() {
   const t = state.currentThread;
+  const enabledEl = $('#rpAutoReplyEnabled');
+  const statusEl = $('#rpAutoReplyStatus');
+  const infoEl = $('#rpAutoReplyInfo');
+  if (!enabledEl || !statusEl || !infoEl) return;
   const recentEl = $('#rpAutoReplyRecent');
   if (!t || !state.ownId) {
-    $('#rpAutoReplyStatus').textContent = 'Mở 1 hội thoại trước';
-    $('#rpAutoReplyEnabled').checked = false;
-    $('#rpAutoReplyInfo').textContent = '';
+    statusEl.textContent = 'Mở 1 hội thoại trước';
+    enabledEl.checked = false;
+    infoEl.textContent = '';
     if (recentEl) recentEl.hidden = true;
     return;
   }
   const r = await api(`/api/auto-reply/thread/${state.ownId}/${encodeURIComponent(t.id)}`);
   autoReplyCurrent = r.data || null;
   const enabled = !!(autoReplyCurrent && autoReplyCurrent.enabled);
-  $('#rpAutoReplyEnabled').checked = enabled;
+  enabledEl.checked = enabled;
   if (autoReplyCurrent && enabled) {
     const modeLabel = { ai: 'AI tạo', static: 'Câu cố định', keyword: 'Theo từ khoá' }[autoReplyCurrent.mode] || autoReplyCurrent.mode;
     const log = await api(`/api/auto-reply/log/${state.ownId}/${encodeURIComponent(t.id)}`);
     const logs = log.data || [];
     const today = logs.filter(l => (Date.now() / 1000 - l.ts) < 86400).length;
-    $('#rpAutoReplyStatus').textContent = `${modeLabel} · ${today} reply / 24h`;
-    $('#rpAutoReplyInfo').textContent = '';
+    statusEl.textContent = `${modeLabel} · ${today} reply / 24h`;
+    infoEl.textContent = '';
     const logBox = $('#rpAutoReplyLog');
     if (recentEl) recentEl.hidden = logs.length === 0;
     if (logBox && logs.length) {
@@ -1237,8 +1462,8 @@ async function loadAutoReplyPanel() {
       logBox.innerHTML = '';
     }
   } else {
-    $('#rpAutoReplyStatus').textContent = 'Đang tắt';
-    $('#rpAutoReplyInfo').textContent = '';
+    statusEl.textContent = 'Đang tắt';
+    infoEl.textContent = '';
     const logBox = $('#rpAutoReplyLog');
     if (logBox) logBox.innerHTML = '';
     if (recentEl) recentEl.hidden = true;
@@ -1246,9 +1471,11 @@ async function loadAutoReplyPanel() {
 }
 
 async function quickToggleAutoReply(enabled) {
+  const enabledEl = $('#rpAutoReplyEnabled');
+  if (!enabledEl) return;
   const t = state.currentThread;
   if (!t || !state.ownId) {
-    $('#rpAutoReplyEnabled').checked = false;
+    enabledEl.checked = false;
     return toast('Mở 1 hội thoại trước', 'err');
   }
   // Nếu bật mới mà chưa có cài đặt → dùng default AI
@@ -1275,7 +1502,7 @@ async function quickToggleAutoReply(enabled) {
     reply_all_in_group: t.type === 1 ? replyAllInGroup : false,
   };
   const r = await api('/api/auto-reply/thread', { method: 'POST', body });
-  if (!r.ok) { $('#rpAutoReplyEnabled').checked = !enabled; return toast('Lỗi: ' + r.error, 'err'); }
+  if (!r.ok) { enabledEl.checked = !enabled; return toast('Lỗi: ' + r.error, 'err'); }
   toast(enabled
     ? (replyAllInGroup && t.type === 1 ? 'Đã bật cho nhóm: reply toàn bộ tin nhắn' : (enforceMentionForNewGroup ? 'Đã bật cho nhóm ở chế độ an toàn: chỉ reply khi @mention' : 'Đã bật tự động trả lời'))
     : 'Đã tắt tự động trả lời', 'ok');
@@ -1742,6 +1969,7 @@ async function testAutoReplyNow() {
   const t = state.currentThread;
   if (!t || !state.ownId) return toast('Mở 1 hội thoại trước', 'err');
   const box = $('#rpAutoReplyTestResult');
+  if (!box) return;
   box.classList.remove('hidden');
   const closeBtn = '<button class="ar-test-close" type="button" aria-label="Đóng">×</button>';
   box.innerHTML = `${closeBtn}<div>⏳ Đang gọi AI...</div>`;
@@ -1761,6 +1989,7 @@ async function testAutoReplyNow() {
 }
 
 async function openAutoReplyModal() {
+  if (!$('#modalAutoReply')) return toast('Tính năng tự động trả lời đã được gỡ khỏi màn chat.', 'info');
   const t = state.currentThread;
   if (!t) return toast('Mở 1 hội thoại trước', 'err');
   $('#arThreadName').textContent = `Hội thoại: ${t.name || '—'} (${t.type === 1 ? 'nhóm' : 'cá nhân'})`;
@@ -2015,8 +2244,13 @@ function clearCurrentAiHistory() {
 }
 
 function toggleAiPanel() {
+  const panel = $('#aiPanel');
+  if (!panel) {
+    document.body.classList.remove('ai-open', 'ai-overlay');
+    return;
+  }
   const open = document.body.classList.toggle('ai-open');
-  $('#aiPanel').classList.toggle('hidden', !open);
+  panel.classList.toggle('hidden', !open);
   // Khi đang ở page khác (Fanpage etc.) → bật overlay mode
   if (open && document.body.classList.contains('page-active')) {
     document.body.classList.add('ai-overlay');
@@ -2027,13 +2261,13 @@ function toggleAiPanel() {
     refreshAiContext();
     renderAiLog();
     if (typeof loadAutoReplyPanel === 'function') loadAutoReplyPanel();
-    $('#aiInput').focus();
+    $('#aiInput')?.focus();
   }
 }
 function closeAiPanel() {
   document.body.classList.remove('ai-open');
   document.body.classList.remove('ai-overlay');
-  $('#aiPanel').classList.add('hidden');
+  $('#aiPanel')?.classList.add('hidden');
 }
 
 // Phát hiện context đang active: Zalo hay Fanpage
@@ -2065,11 +2299,13 @@ function getActiveChatContext() {
 }
 
 function refreshAiContext() {
+  const ctxEl = $('#aiCtx');
+  if (!ctxEl) return;
   const ctx = getActiveChatContext();
-  if (!ctx) { $('#aiCtx').textContent = 'Mở 1 hội thoại để AI có bối cảnh.'; return; }
+  if (!ctx) { ctxEl.textContent = 'Mở 1 hội thoại để AI có bối cảnh.'; return; }
   const recent = ctx.messages.slice(-15);
   const histLen = currentAiHistory().length;
-  $('#aiCtx').textContent = `${ctx.name} (${ctx.kind}) · ${recent.length} tin nạp bối cảnh · ${Math.floor(histLen / 2)} lượt hỏi AI trước đó`;
+  ctxEl.textContent = `${ctx.name} (${ctx.kind}) · ${recent.length} tin nạp bối cảnh · ${Math.floor(histLen / 2)} lượt hỏi AI trước đó`;
 }
 
 function buildThreadContext() {
@@ -2086,6 +2322,388 @@ function buildThreadContext() {
     return `[${time}] ${who}: ${text.slice(0, 300)}`;
   });
   return `Hội thoại với ${ctx.name} (${ctx.kind}):\n${lines.join('\n')}`;
+}
+
+const SALES_ADVISOR_ENABLED_KEY = 'salesAdvisor.enabled.v1';
+const SALES_ADVISOR_ASK_HISTORY_KEY = 'salesAdvisor.askHistory.v1';
+const advisorState = {
+  enabled: false,
+  loading: false,
+  threadId: null,
+  suggestions: [],
+  error: '',
+  requestSeq: 0,
+  timer: null,
+  askHistory: {},
+  askLoading: false,
+  askThreadId: null,
+  askError: '',
+};
+
+function loadSalesAdvisorPrefs() {
+  advisorState.enabled = localStorage.getItem(SALES_ADVISOR_ENABLED_KEY) === '1';
+  try {
+    advisorState.askHistory = JSON.parse(localStorage.getItem(SALES_ADVISOR_ASK_HISTORY_KEY) || '{}') || {};
+  } catch {
+    advisorState.askHistory = {};
+  }
+}
+
+function persistSalesAdvisorPrefs() {
+  localStorage.setItem(SALES_ADVISOR_ENABLED_KEY, advisorState.enabled ? '1' : '0');
+}
+
+function persistSalesAdvisorAskHistory() {
+  try {
+    const entries = Object.entries(advisorState.askHistory || {}).slice(-50);
+    const compact = {};
+    for (const [threadId, list] of entries) {
+      compact[threadId] = (Array.isArray(list) ? list : []).slice(-8);
+    }
+    advisorState.askHistory = compact;
+    localStorage.setItem(SALES_ADVISOR_ASK_HISTORY_KEY, JSON.stringify(compact));
+  } catch {}
+}
+
+function openRightPanel() {
+  document.body.classList.remove('rightbar-closed');
+  $('#rightbar')?.classList.remove('hidden');
+}
+
+function resetSalesAdvisorForThread(threadId) {
+  if (advisorState.timer) clearTimeout(advisorState.timer);
+  advisorState.timer = null;
+  advisorState.requestSeq += 1;
+  advisorState.loading = false;
+  advisorState.threadId = threadId || null;
+  advisorState.suggestions = [];
+  advisorState.error = '';
+  advisorState.askError = '';
+  renderSalesAdvisorPanel();
+}
+
+function normalizeSalesAdvisorContent(content) {
+  if (typeof content === 'string') return content;
+  if (!content || typeof content !== 'object') return '';
+  return content.msg || content.text || content.title || content.description || content.href || JSON.stringify(content);
+}
+
+async function copySalesAdvisorText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.left = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  ta.remove();
+  return ok;
+}
+
+function getSalesAdvisorContext() {
+  const ctx = getActiveChatContext();
+  if (!ctx || ctx.type !== 'zalo') return null;
+  return ctx;
+}
+
+function buildSalesAdvisorPayload(ctx) {
+  const messages = (ctx.messages || []).slice(-15).map(m => ({
+    ts: m.ts,
+    fromName: m.fromName || '',
+    isSelf: !!m.isSelf,
+    content: m.content,
+    text: normalizeSalesAdvisorContent(m.content),
+  })).filter(m => String(m.text || '').trim());
+  return {
+    threadId: ctx.threadId,
+    threadName: ctx.name || '',
+    messages,
+  };
+}
+
+function normalizeAdvisorSuggestions(list, limit = 3) {
+  return (Array.isArray(list) ? list : [])
+    .map(s => ({ text: String(typeof s === 'string' ? s : (s?.text || '')).trim() }))
+    .filter(s => s.text)
+    .slice(0, limit);
+}
+
+async function useAdvisorText(text) {
+  const input = $('#msgInput');
+  if (!input) return;
+  input.value = text;
+  input.focus();
+  input.dispatchEvent(new Event('input'));
+  toast('Đã đưa vào ô nhắn', 'ok');
+}
+
+function bindAdvisorSuggestionActions(root, suggestions) {
+  root.querySelectorAll('.advisor-card').forEach(card => {
+    const suggestion = suggestions[+card.dataset.idx];
+    card.querySelectorAll('button').forEach(b => {
+      b.onclick = async () => {
+        const text = suggestion?.text || '';
+        if (!text) return;
+        if (b.dataset.act === 'copy') {
+          const copied = await copySalesAdvisorText(text);
+          toast(copied ? 'Đã sao chép' : 'Không sao chép được', copied ? 'ok' : 'err');
+          return;
+        }
+        await useAdvisorText(text);
+      };
+    });
+  });
+}
+
+function renderSalesAdvisorPanel() {
+  const btn = $('#salesAdvisorBtn');
+  const toggle = $('#salesAdvisorToggle');
+  const status = $('#salesAdvisorStatus');
+  const list = $('#salesAdvisorSuggestions');
+  const refresh = $('#salesAdvisorRefresh');
+  if (!status || !list) return;
+
+  const ctx = getSalesAdvisorContext();
+  btn?.classList.toggle('is-active', advisorState.enabled);
+  if (toggle) toggle.checked = advisorState.enabled;
+  if (refresh) refresh.disabled = !advisorState.enabled || advisorState.loading || !ctx;
+
+  const isCurrent = !!ctx && advisorState.threadId === ctx.threadId;
+  const suggestions = advisorState.enabled && isCurrent ? advisorState.suggestions : [];
+  status.className = 'advisor-status';
+  if (!advisorState.enabled) {
+    status.textContent = 'Đang tắt';
+  } else if (!ctx) {
+    status.textContent = 'Chọn một hội thoại Zalo để nhận gợi ý.';
+  } else if (advisorState.loading && isCurrent) {
+    status.textContent = 'Đang tạo gợi ý...';
+  } else if (advisorState.error && isCurrent) {
+    status.textContent = advisorState.error;
+    status.classList.add('err');
+  } else if (suggestions.length) {
+    status.textContent = 'Gợi ý cho hội thoại hiện tại';
+  } else {
+    status.textContent = 'Chờ tin nhắn mới từ khách hoặc bấm Gợi ý lại.';
+  }
+
+  list.innerHTML = suggestions.map((s, idx) => `
+    <div class="advisor-card" data-idx="${idx}">
+      <div class="advisor-card-text">${escapeHtml(s.text || '')}</div>
+      <div class="advisor-card-actions">
+        <button class="btn-ghost" data-act="use"><i data-lucide="corner-down-left"></i> Dùng</button>
+        <button class="btn-ghost" data-act="copy"><i data-lucide="copy"></i> Sao chép</button>
+      </div>
+    </div>
+  `).join('');
+
+  bindAdvisorSuggestionActions(list, suggestions);
+  renderSalesAdvisorAsk();
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function renderSalesAdvisorAsk() {
+  const stateEl = $('#salesAdvisorAskState');
+  const log = $('#salesAdvisorAskLog');
+  const form = $('#salesAdvisorAskForm');
+  const input = $('#salesAdvisorAskInput');
+  const submit = form?.querySelector('button[type="submit"]');
+  const chips = $$('.advisor-ask-chips [data-advisor-prompt]');
+  if (!stateEl || !log || !form || !input) return;
+
+  const ctx = getSalesAdvisorContext();
+  const isLoading = advisorState.askLoading && !!ctx && advisorState.askThreadId === ctx.threadId;
+  const canAsk = advisorState.enabled && !!ctx && !isLoading;
+  input.disabled = !canAsk;
+  if (submit) submit.disabled = !canAsk;
+  chips.forEach(btn => { btn.disabled = !canAsk; });
+  stateEl.textContent = isLoading ? 'Đang hỏi...' : (advisorState.askError || '');
+
+  if (!advisorState.enabled) {
+    log.innerHTML = '<div class="advisor-ask-empty">Bật cố vấn để hỏi AI về hội thoại này.</div>';
+    return;
+  }
+  if (!ctx) {
+    log.innerHTML = '<div class="advisor-ask-empty">Chọn một hội thoại Zalo để hỏi AI.</div>';
+    return;
+  }
+
+  const rows = advisorState.askHistory[ctx.threadId] || [];
+  if (!rows.length && !isLoading) {
+    log.innerHTML = '<div class="advisor-ask-empty">Ví dụ: “Tôi muốn chốt thêm sản phẩm nữa thì nói sao?”</div>';
+    return;
+  }
+
+  log.innerHTML = rows.map((item, i) => {
+    const suggestions = normalizeAdvisorSuggestions(item.suggestions, 3);
+    return `
+      <div class="advisor-ask-item" data-ask-idx="${i}">
+        <div class="advisor-ask-q">Bạn hỏi: ${escapeHtml(item.question || '')}</div>
+        ${item.answer ? `<div class="advisor-ask-a">${escapeHtml(item.answer)}</div>` : ''}
+        ${suggestions.length ? `<div class="advisor-ask-suggestions">${suggestions.map((s, idx) => `
+          <div class="advisor-card" data-idx="${idx}">
+            <div class="advisor-card-text">${escapeHtml(s.text)}</div>
+            <div class="advisor-card-actions">
+              <button class="btn-ghost" data-act="use"><i data-lucide="corner-down-left"></i> Dùng</button>
+              <button class="btn-ghost" data-act="copy"><i data-lucide="copy"></i> Sao chép</button>
+            </div>
+          </div>
+        `).join('')}</div>` : ''}
+      </div>`;
+  }).join('') + (isLoading ? '<div class="advisor-ask-empty">Đang tạo câu trả lời mới...</div>' : '');
+
+  log.querySelectorAll('.advisor-ask-item').forEach(itemEl => {
+    const item = rows[+itemEl.dataset.askIdx];
+    bindAdvisorSuggestionActions(itemEl, normalizeAdvisorSuggestions(item?.suggestions, 3));
+  });
+  log.scrollTop = log.scrollHeight;
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function setSalesAdvisorEnabled(enabled, opts = {}) {
+  advisorState.enabled = !!enabled;
+  persistSalesAdvisorPrefs();
+  if (!advisorState.enabled) {
+    if (advisorState.timer) clearTimeout(advisorState.timer);
+    advisorState.timer = null;
+    advisorState.loading = false;
+    advisorState.error = '';
+    advisorState.requestSeq += 1;
+  }
+  if (opts.openPanel) openRightPanel();
+  renderSalesAdvisorPanel();
+  if (advisorState.enabled && opts.requestNow) requestSalesAdvisorSuggestions('manual');
+}
+
+function toggleSalesAdvisorFromHeader() {
+  const willEnable = !advisorState.enabled;
+  setSalesAdvisorEnabled(willEnable, { openPanel: true, requestNow: willEnable });
+}
+
+async function requestSalesAdvisorSuggestions(reason = 'manual') {
+  const ctx = getSalesAdvisorContext();
+  if (!ctx || !ctx.threadId) {
+    if (reason === 'manual') toast('Hãy chọn một hội thoại Zalo trước', 'err');
+    return;
+  }
+  if (!advisorState.enabled) {
+    renderSalesAdvisorPanel();
+    return;
+  }
+  const payload = buildSalesAdvisorPayload(ctx);
+  advisorState.threadId = ctx.threadId;
+  advisorState.error = '';
+  if (!payload.messages.length) {
+    advisorState.suggestions = [];
+    advisorState.error = 'Chưa có đủ nội dung hội thoại để gợi ý.';
+    renderSalesAdvisorPanel();
+    return;
+  }
+
+  const seq = ++advisorState.requestSeq;
+  const threadId = ctx.threadId;
+  advisorState.loading = true;
+  renderSalesAdvisorPanel();
+  try {
+    const r = await api('/api/ai/sales-suggestions', { method: 'POST', body: payload });
+    if (seq !== advisorState.requestSeq || getSalesAdvisorContext()?.threadId !== threadId) return;
+    if (!r.ok) {
+      advisorState.suggestions = [];
+      advisorState.error = r.error || 'Không tạo được gợi ý.';
+      return;
+    }
+    advisorState.suggestions = normalizeAdvisorSuggestions(r.suggestions, 2);
+    advisorState.error = advisorState.suggestions.length ? '' : 'AI chưa trả về gợi ý phù hợp.';
+  } catch (e) {
+    if (seq === advisorState.requestSeq && getSalesAdvisorContext()?.threadId === threadId) {
+      advisorState.suggestions = [];
+      advisorState.error = e.message || 'Không gọi được AI.';
+    }
+  } finally {
+    if (seq === advisorState.requestSeq && getSalesAdvisorContext()?.threadId === threadId) {
+      advisorState.loading = false;
+      renderSalesAdvisorPanel();
+    }
+  }
+}
+
+async function askSalesAdvisor(question) {
+  const q = String(question || '').trim();
+  if (!q) return;
+  const ctx = getSalesAdvisorContext();
+  if (!ctx || !ctx.threadId) return toast('Hãy chọn một hội thoại Zalo trước', 'err');
+  if (!advisorState.enabled) return toast('Bật cố vấn chốt sale trước khi hỏi AI', 'info');
+  if (advisorState.askLoading) return toast('AI đang trả lời, đợi xong hãy hỏi tiếp', 'info');
+
+  const payload = buildSalesAdvisorPayload(ctx);
+  if (!payload.messages.length) return toast('Chưa có đủ nội dung hội thoại để hỏi AI', 'err');
+  payload.question = q;
+  payload.history = (advisorState.askHistory[ctx.threadId] || [])
+    .slice(-4)
+    .map(item => ({
+      question: String(item.question || '').slice(0, 500),
+      answer: String(item.answer || '').slice(0, 800),
+      suggestions: normalizeAdvisorSuggestions(item.suggestions, 3),
+    }));
+
+  advisorState.askLoading = true;
+  advisorState.askThreadId = ctx.threadId;
+  advisorState.askError = '';
+  renderSalesAdvisorAsk();
+  try {
+    const r = await api('/api/ai/sales-advisor-chat', { method: 'POST', body: payload });
+    if (!r.ok) {
+      advisorState.askError = r.error || 'Không hỏi được AI.';
+      toast('Lỗi AI: ' + advisorState.askError, 'err');
+      return;
+    }
+    const suggestions = normalizeAdvisorSuggestions(r.suggestions, 3);
+    const item = {
+      question: q,
+      answer: String(r.answer || '').trim(),
+      suggestions,
+      ts: Date.now(),
+    };
+    advisorState.askHistory[ctx.threadId] ||= [];
+    advisorState.askHistory[ctx.threadId].push(item);
+    advisorState.askHistory[ctx.threadId] = advisorState.askHistory[ctx.threadId].slice(-8);
+    persistSalesAdvisorAskHistory();
+    if (suggestions.length) {
+      advisorState.threadId = ctx.threadId;
+      advisorState.suggestions = suggestions;
+      advisorState.error = '';
+    }
+  } catch (e) {
+    advisorState.askError = e.message || 'Không gọi được AI.';
+    toast('Lỗi AI: ' + advisorState.askError, 'err');
+  } finally {
+    advisorState.askLoading = false;
+    advisorState.askThreadId = null;
+    renderSalesAdvisorPanel();
+  }
+}
+
+function maybeScheduleSalesAdvisor(m) {
+  if (!advisorState.enabled || !m || m.kind !== 'message' || m.isSelf) return;
+  const ctx = getSalesAdvisorContext();
+  if (!ctx || ctx.threadId !== m.threadId) return;
+  if (advisorState.timer) clearTimeout(advisorState.timer);
+  const threadId = m.threadId;
+  advisorState.threadId = threadId;
+  advisorState.error = '';
+  renderSalesAdvisorPanel();
+  advisorState.timer = setTimeout(() => {
+    advisorState.timer = null;
+    if (!advisorState.enabled || state.currentThread?.id !== threadId) return;
+    requestSalesAdvisorSuggestions('incoming');
+  }, 800);
 }
 
 function renderMarkdown(raw) {
@@ -2172,7 +2790,7 @@ function renderAiLog() {
   if (window.lucide) window.lucide.createIcons();
 }
 
-async function sendAiMessage() {
+async function sendAiMessage(task) {
   if (aiState.busy) return toast('AI đang xử lý, đợi xong hãy hỏi tiếp', 'info');
   const ctx = getActiveChatContext();
   if (!ctx) return toast('Mở 1 hội thoại trước', 'err');
@@ -2203,6 +2821,7 @@ async function sendAiMessage() {
       body: JSON.stringify({
         messages: history.slice(0, -1),
         threadContext: buildThreadContext(),
+        task: typeof task === 'string' ? task : 'advisor',
       }),
     });
     if (!resp.ok || !resp.body) throw new Error('HTTP ' + resp.status);
@@ -2455,6 +3074,7 @@ function setupWS() {
 
 function onWSMessage(m) {
   if (m.kind === 'message' && m.ownId === state.ownId) {
+    if (!m.isSelf) playIncomingSound(m.threadId);
     const t = state.threads.find(x => x.id === m.threadId);
     if (t) {
       t.lastMsg = m.preview || m.content;
@@ -2468,6 +3088,7 @@ function onWSMessage(m) {
     if (state.currentThread && state.currentThread.id === m.threadId) {
       state.messages.push({ msgId: m.msgId, ownId: m.ownId, threadId: m.threadId, threadType: m.threadType, fromId: m.fromId, fromName: m.fromName, content: m.content, ts: m.ts, isSelf: m.isSelf ? 1 : 0, type: m.type || 0, meta: m.meta });
       renderMessages(true);
+      maybeScheduleSalesAdvisor(m);
     } else if (!m.isSelf) {
       toast(`📩 ${m.fromName || 'Tin mới'}: ${(m.content || '').slice(0, 60)}`, 'info');
     }
@@ -2513,13 +3134,15 @@ function onWSMessage(m) {
   }
   // Fanpage realtime
   if (m.kind === 'fb-message') {
+    const isIncomingFbMessage = !m.isFromPage && !m.isNote;
+    if (isIncomingFbMessage) playIncomingSound(m.conversationId);
     if (document.querySelector('#pageFanpage:not(.hidden)')) {
       // Đang ở trang Fanpage → reload nếu thuộc page đang chọn
       if (m.pageId === fpState.selectedPageId) {
         loadFbConvos();
         if (m.conversationId === fpState.selectedConvoId) loadFbMessages(m.conversationId);
       }
-    } else if (!m.isFromPage && !m.isNote) {
+    } else if (isIncomingFbMessage) {
       // Đang trang khác → notification
       toast(`📩 FB: ${m.customerName || 'Khách'}: ${(m.content || '').slice(0, 50)}`, 'info');
     }
@@ -2565,15 +3188,6 @@ function onWSMessage(m) {
   }
   if (m.kind === 'typing' && m.ownId === state.ownId && state.currentThread?.id === m.threadId) {
     showTypingIndicator(m);
-  }
-  if (m.kind === 'auto-reply-sent' && m.ownId === state.ownId) {
-    toast(`🤖 AI tự động trả lời (${m.mode}): ${(m.content || '').slice(0, 80)}`, 'info');
-    if (state.currentThread?.id === m.threadId) loadAutoReplyPanel();
-  }
-  if (m.kind === 'auto-reply-skipped' && m.ownId === state.ownId) {
-    const t = state.threads.find(x => x.id === m.threadId);
-    const name = t?.name || 'hội thoại';
-    toast(`⚠️ ${name}: ${m.message}`, 'warn');
   }
 }
 
@@ -2693,7 +3307,6 @@ function openModal(id) {
   if (id === 'modalAddAcc') resetAddAccModal();
   if (id === 'modalTemplate') renderTplList();
   if (id === 'modalSchedule') loadScheduled();
-  if (id === 'modalAutoreply') loadAutoReplies();
   if (id === 'modalBroadcast') loadBroadcasts();
 }
 function closeModal() {
@@ -2913,7 +3526,15 @@ async function searchMessages(q) {
   `).join('') || '<div class="status-line">Không tìm thấy</div>';
 }
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+  setupNotificationSoundUnlock();
+  loadNotifPrefs();
+  loadSalesAdvisorPrefs();
+  const soundBtn = $('#soundToggleBtn');
+  if (soundBtn) soundBtn.onclick = toggleGlobalSound;
+  const muteBtn = $('#muteThreadBtn');
+  if (muteBtn) muteBtn.onclick = toggleThreadMute;
+  updateSoundButtons();
   $('#accSwitchBtn').onclick = () => $('#accDropdown').classList.toggle('hidden');
   $('#accCurrent').onclick = (e) => { if (e.target.id !== 'accSwitchBtn') $('#accDropdown').classList.toggle('hidden'); };
   $('#addAccBtn').onclick = () => { $('#accDropdown').classList.add('hidden'); openModal('modalAddAcc'); };
@@ -2923,6 +3544,8 @@ document.addEventListener('DOMContentLoaded', () => {
   $$('[data-close]').forEach(b => b.onclick = closeModal);
   $('#modalOverlay').onclick = (e) => { if (e.target.id === 'modalOverlay') closeModal(); };
   initLicenseGate();
+  await loadAppContext();
+  applyFeatureFlags();
 
   $('#startQrBtn').onclick = startQRLogin;
   $('#sendBtn').onclick = sendCurrentMessage;
@@ -2983,7 +3606,6 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#bulkSendBtn').onclick = doBulkSend;
   $('#bcSendBtn').onclick = doBroadcast;
   $('#schAddBtn').onclick = addScheduled;
-  $('#arAddBtn').onclick = addAutoReply;
 
   $('#searchInChat').onclick = openInChatSearch;
   $('#inChatSearchClose').onclick = closeInChatSearch;
@@ -2997,33 +3619,34 @@ document.addEventListener('DOMContentLoaded', () => {
     document.body.classList.remove('rightbar-closed');
     $('#rightbar').classList.remove('hidden');
   };
-  $('#deleteChatBtn').onclick = deleteCurrentThread;
-  $('#aiAdvisorBtn').onclick = toggleAiPanel;
-  $('#aiClose').onclick = () => closeAiPanel();
-  $('#aiClearBtn').onclick = () => {
-    if (!state.currentThread) return toast('Mở 1 hội thoại trước', 'err');
-    if (!confirm(`Xoá toàn bộ lịch sử AI cho "${state.currentThread.name}"?`)) return;
-    clearCurrentAiHistory();
-    refreshAiContext();
-    toast('Đã xoá lịch sử AI của hội thoại này', 'ok');
+  $('#salesAdvisorBtn').onclick = toggleSalesAdvisorFromHeader;
+  $('#salesAdvisorToggle').onchange = (e) => {
+    setSalesAdvisorEnabled(e.target.checked, { openPanel: true, requestNow: e.target.checked });
   };
-  $('#aiSendBtn').onclick = sendAiMessage;
-  loadAiHistoriesFromStorage();
-  $('#aiInput').onkeydown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendAiMessage(); }
+  $('#salesAdvisorRefresh').onclick = () => requestSalesAdvisorSuggestions('manual');
+  const askForm = $('#salesAdvisorAskForm');
+  if (askForm) askForm.onsubmit = (e) => {
+    e.preventDefault();
+    const input = $('#salesAdvisorAskInput');
+    const q = input?.value.trim() || '';
+    if (!q) return;
+    input.value = '';
+    askSalesAdvisor(q);
   };
-  document.querySelectorAll('.ai-quick').forEach(c => {
-    c.onclick = () => { $('#aiInput').value = c.dataset.prompt; sendAiMessage(); };
+  $$('.advisor-ask-chips [data-advisor-prompt]').forEach(btn => {
+    btn.onclick = () => {
+      const q = btn.dataset.advisorPrompt || '';
+      const input = $('#salesAdvisorAskInput');
+      if (input) input.value = q;
+      askSalesAdvisor(q);
+    };
   });
+  $('#deleteChatBtn').onclick = deleteCurrentThread;
 
   $('#rpEditLabelsBtn').onclick = (e) => {
     if (!state.currentThread) return toast('Hãy chọn một hội thoại trước', 'err');
     openLabelPickerForThread(state.currentThread, e);
   };
-
-  $('#rpAutoReplyEnabled').onchange = (e) => quickToggleAutoReply(e.target.checked);
-  $('#rpAutoReplyConfigBtn').onclick = openAutoReplyModal;
-  $('#rpAutoReplyTestBtn').onclick = testAutoReplyNow;
 
   $('#rpScheduleBtn').onclick = () => {
     if (state.currentThread) $('#schThread').value = state.currentThread.id;
@@ -3046,6 +3669,7 @@ document.addEventListener('DOMContentLoaded', () => {
     renderMessages();
     state.threads = state.threads.filter(t => t.id !== state.currentThread.id);
     state.currentThread = null;
+    resetSalesAdvisorForThread(null);
     $('#chatHeader').classList.add('hidden');
     $('#chatFooter').classList.add('hidden');
     $('#messages').classList.add('hidden');
@@ -3070,6 +3694,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setupTheme();
   setupWS();
   loadAccounts();
+  renderSalesAdvisorPanel();
   if (window.lucide) window.lucide.createIcons();
 });
 
@@ -3878,6 +4503,44 @@ function renderPspGroups() {
   });
 }
 
+async function applyPspMemberScanResponse(r) {
+  pspState.links = [];
+  pspState.scannedFromLinks = [];
+  renderPspLinks();
+  $('#pspLinkScanResult').innerHTML = '';
+  const scannedMembers = (r.data || []).map(m => typeof m === 'string' ? { userId: m } : m);
+  pspState.members = scannedMembers;
+  if (r.meta?.partial) {
+    const totalText = r.meta.totalMember || '?';
+    const locked = Number(r.meta.lockViewMember) === 1 || r.meta.lockViewMember === true || r.meta.previousLockViewMember === true;
+    const triedTemporaryUnlock = !!r.meta.temporaryUnlocked;
+    const reason = triedTemporaryUnlock
+      ? 'Đã mở tạm danh sách nhưng Zalo vẫn chỉ trả về một phần cho tài khoản hiện tại.'
+      : locked
+      ? 'Zalo đang khóa quyền xem danh sách thành viên của nhóm này.'
+      : 'Zalo chỉ trả về một phần danh sách thành viên cho tài khoản hiện tại.';
+    const unlockBtn = locked
+      ? ' <button id="pspUnlockMembersBtn" class="btn-ghost" style="padding:3px 8px;font-size:11px">Mở tạm & quét lại</button>'
+      : '';
+    const restoreWarning = r.meta.restoreError
+      ? ` Quét xong nhưng chưa khóa lại được: ${escapeHtml(r.meta.restoreError)}`
+      : '';
+    $('#pspLinkScanResult').innerHTML = `<div class="status-line" style="color:var(--warning)">Chỉ quét được ${scannedMembers.length}/${totalText} thành viên. ${reason} Cần tài khoản trưởng/phó nhóm hoặc quyền xem thành viên để lấy đủ.${unlockBtn}${restoreWarning}</div>`;
+    const unlockEl = $('#pspUnlockMembersBtn');
+    if (unlockEl) unlockEl.onclick = unlockPspGroupMemberListAndReload;
+  } else if (r.meta?.temporaryUnlocked) {
+    const totalText = r.meta.totalMember || scannedMembers.length;
+    const restoreText = r.meta.restoreError
+      ? ` Quét xong nhưng chưa khóa lại được: ${escapeHtml(r.meta.restoreError)}`
+      : ' Đã khóa lại danh sách thành viên sau khi quét.';
+    $('#pspLinkScanResult').innerHTML = `<div class="status-line" style="color:var(--ok)">Đã quét được ${scannedMembers.length}/${totalText} thành viên bằng cách mở tạm danh sách.${restoreText}</div>`;
+  }
+  if (!pspState.friends.length) await loadPspFriends();
+  await loadPspMemberLabels();
+  pspState.selectedMembers = new Set();
+  renderPspMembers();
+}
+
 async function loadPspMembers() {
   const gid = pspState.selectedGroupId;
   if (!gid) return toast('Hãy chọn một nhóm trước', 'err');
@@ -3885,15 +4548,34 @@ async function loadPspMembers() {
   const wrap = $('#pspMemList');
   wrap.innerHTML = '<div class="empty" style="padding:14px">Đang quét thành viên (có thể mất vài giây cho nhóm lớn)...</div>';
   const r = await api(`/api/chat/group-members/${state.ownId}/${gid}`);
-  pspState.links = [];
-  pspState.scannedFromLinks = [];
-  renderPspLinks();
-  $('#pspLinkScanResult').innerHTML = '';
-  pspState.members = (r.data || []).map(m => typeof m === 'string' ? { userId: m } : m);
-  if (!pspState.friends.length) await loadPspFriends();
-  await loadPspMemberLabels();
-  pspState.selectedMembers = new Set();
-  renderPspMembers();
+  if (!r.ok) {
+    wrap.innerHTML = '<div class="empty" style="padding:14px">Không quét được thành viên.</div>';
+    toast('Lỗi quét thành viên: ' + (r.error || 'Không rõ lỗi'), 'err');
+    return;
+  }
+  await applyPspMemberScanResponse(r);
+}
+
+async function unlockPspGroupMemberListAndReload() {
+  const gid = pspState.selectedGroupId;
+  if (!gid) return toast('Hãy chọn một nhóm trước', 'err');
+  const ok = confirm('Mở tạm quyền xem danh sách thành viên để quét, sau đó hệ thống sẽ khóa lại?\n\nChỉ tài khoản trưởng/phó nhóm mới đổi được. Các cấu hình nhóm khác sẽ được giữ nguyên.');
+  if (!ok) return;
+  const box = $('#pspLinkScanResult');
+  box.innerHTML = '<div class="status-line">Đang mở tạm danh sách thành viên để quét...</div>';
+  const r = await api(`/api/chat/group-members/${state.ownId}/${gid}/unlock-view`, {
+    method: 'POST',
+    body: { confirm: true },
+  });
+  if (!r.ok) {
+    box.innerHTML = `<div class="status-line" style="color:var(--danger)">Không mở tạm được danh sách thành viên: ${escapeHtml(r.error || 'Không rõ lỗi')}</div>`;
+    toast('Không đủ quyền hoặc Zalo từ chối đổi cấu hình nhóm', 'err');
+    return;
+  }
+  if (r.meta?.restoreError) toast('Đã quét xong nhưng cần kiểm tra trạng thái khóa danh sách', 'err');
+  else if (r.meta?.partial) toast('Đã quét xong nhưng Zalo vẫn chưa trả đủ thành viên', 'info');
+  else toast('Đã quét đủ danh sách thành viên', 'ok');
+  await applyPspMemberScanResponse(r);
 }
 
 function isMessageMemberLabelPage() {
@@ -4221,8 +4903,8 @@ const ROUTE_TO_ACTION = {
   '/nhom/moi-tv-khac': 'grp-invite-other',
   '/nhom/roi-nhom': 'grp-leave',
   '/loi-moi-ket-ban': 'invites',
-  '/tu-dong-tra-loi': 'autoreply-mgmt',
   '/backup-ban-be': 'backup',
+  '/tien-ich/gui-bao-cao-tu-dong': 'rhino-auto-report',
   '/cai-dat': 'settings',
 };
 const ACTION_TO_ROUTE = Object.fromEntries(Object.entries(ROUTE_TO_ACTION).map(([k, v]) => [v, k]));
@@ -4239,6 +4921,10 @@ function isSidebarVisuallyCollapsed() {
 function navigateNavElement(el) {
   const href = el.getAttribute('href') || ACTION_TO_ROUTE[el.dataset.action];
   const action = el.dataset.action;
+  if (isClientFeatureDisabled(action)) {
+    toast('Tính năng này đã được loại bỏ trong bản Mac/Windows.', 'info');
+    return;
+  }
   if (href && href !== location.pathname) {
     history.pushState({ action }, '', href);
     routeToCurrentPath();
@@ -4297,8 +4983,8 @@ const PAGE_VIEW_ACTIONS = {
   'grp-invite-other': 'pageSendByPhone',
   'grp-leave': 'pageSendByPhone',
   'invites': 'pageInvites',
-  'autoreply-mgmt': 'pageAutoReply',
   'backup': 'pageBackup',
+  'rhino-auto-report': 'pageRhinoAutoReport',
   'settings': 'pageSettings',
   'acc-list': 'pageAccounts',
   'fanpage': 'pageFanpage',
@@ -4329,6 +5015,10 @@ function routeToCurrentPath() {
     return routeToCurrentPath();
   }
   const action = ROUTE_TO_ACTION[path];
+  if (action && isClientFeatureDisabled(action)) {
+    history.replaceState({}, '', '/chat');
+    return routeToCurrentPath();
+  }
   document.querySelectorAll('.nav-item.active, .nav-head.active').forEach(x => x.classList.remove('active'));
   const target = document.querySelector(`[data-action="${action}"]`);
   if (target) {
@@ -4351,8 +5041,8 @@ function routeToCurrentPath() {
     document.body.classList.add('page-active');
     if (action === 'invites') initInvitesPage();
     else if (action === 'backup') initBackupPage();
+    else if (action === 'rhino-auto-report') initRhinoAutoReportPage();
     else if (action === 'settings') initSettingsPage();
-    else if (action === 'autoreply-mgmt') initAutoReplyMgmtPage();
     else if (action === 'acc-list') initAccountsPage();
     else if (action === 'fanpage') initFanpagePage();
     else initSendByPhonePage(action);
@@ -4641,6 +5331,267 @@ async function searchStickers(kw) {
   });
 }
 
+const rhinoReportState = { config: null, groups: [], logs: [], bound: false };
+const RHINO_REPORT_FRAME_LABELS = {
+  f0900: '09h00',
+  f1140: '11h40',
+  f1720: '17h20',
+  f2150: '22h00',
+};
+
+function todayInputValue() {
+  const d = new Date();
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatLogTime(ts) {
+  if (!ts) return '';
+  const n = Number(ts);
+  const d = new Date((n > 1e12 ? n : n * 1000));
+  return d.toLocaleString('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+}
+
+async function initRhinoAutoReportPage() {
+  if (isClientFeatureDisabled('rhino-auto-report')) {
+    history.replaceState({}, '', '/chat');
+    routeToCurrentPath();
+    return;
+  }
+  if (!state.accounts.length || !state.ownId) await loadAccounts();
+  bindRhinoReportPage();
+  if (!$('#rarDate').value) $('#rarDate').value = todayInputValue();
+  await loadRhinoReportConfig();
+  renderRhinoAccountOptions();
+  await loadRhinoReportGroups(false);
+  if (window.lucide) window.lucide.createIcons();
+}
+
+function bindRhinoReportPage() {
+  if (rhinoReportState.bound) return;
+  rhinoReportState.bound = true;
+  $('#rarRefreshBtn').onclick = async () => {
+    await loadRhinoReportConfig();
+    await loadRhinoReportGroups(false);
+    toast('Đã tải lại cấu hình', 'ok');
+  };
+  $('#rarSaveBtn').onclick = () => saveRhinoReportConfig(false);
+  $('#rarLoadGroupsBtn').onclick = () => loadRhinoReportGroups(true);
+  $('#rarOwnId').onchange = () => loadRhinoReportGroups(true);
+  $('#rarPreviewBtn').onclick = () => runRhinoReportAction('preview');
+  $('#rarTestSendBtn').onclick = () => runRhinoReportAction('test-send');
+  $('#rarSendNowBtn').onclick = () => runRhinoReportAction('send-now');
+  $('#rarLeadTestBtn').onclick = () => testRhinoLeadNotify();
+}
+
+async function loadRhinoReportConfig() {
+  const r = await api('/api/rhino-report/config');
+  if (!r.ok) {
+    $('#rarStatus').textContent = 'Không tải được cấu hình: ' + (r.error || '');
+    $('#rarStatus').className = 'status-line err';
+    return;
+  }
+  rhinoReportState.config = r.data || {};
+  rhinoReportState.logs = r.logs || [];
+  renderRhinoReportConfig();
+  renderRhinoReportLogs();
+}
+
+function renderRhinoAccountOptions() {
+  const sel = $('#rarOwnId');
+  const cfgOwnId = rhinoReportState.config?.ownId || state.ownId || '';
+  sel.innerHTML = state.accounts.length
+    ? state.accounts.map(a => `<option value="${escapeHtml(a.ownId)}">${escapeHtml(a.name || 'Tài khoản Zalo')} · ${escapeHtml(a.ownId)}${a.connected ? '' : ' · mất kết nối'}</option>`).join('')
+    : '<option value="">Chưa có tài khoản</option>';
+  if (cfgOwnId) sel.value = cfgOwnId;
+}
+
+function renderRhinoReportConfig() {
+  const cfg = rhinoReportState.config || {};
+  $('#rarEnabled').checked = !!Number(cfg.enabled || 0);
+  $('#rarLeadNotifyEnabled').checked = cfg.leadNotify ? !!Number(cfg.leadNotify.enabled || 0) : true;
+  $('#rarIncludeLink').checked = cfg.includeLink !== 0;
+  $('#rarBaseUrl').value = cfg.rhinoBaseUrl || 'https://rhino.com.vn';
+  $('#rarBotToken').value = '';
+  $('#rarBotToken').placeholder = cfg.botToken ? `Đã lưu: ${cfg.botToken}` : 'Dán token bot nếu chưa có';
+  $('#rarSend0900').value = cfg.send0900 || '09:03';
+  $('#rarSend1140').value = cfg.send1140 || '11:43';
+  $('#rarSend1720').value = cfg.send1720 || '17:23';
+  $('#rarSend2150').value = cfg.send2150 || '22:03';
+  $('#rarGraceMinutes').value = cfg.graceMinutes || 30;
+  const status = $('#rarStatus');
+  status.textContent = cfg.enabled ? 'Đang bật tự động gửi báo cáo.' : 'Đang tắt tự động gửi báo cáo.';
+  status.className = 'status-line ' + (cfg.enabled ? 'ok' : '');
+}
+
+async function loadRhinoReportGroups(forceSync) {
+  const ownId = $('#rarOwnId').value || state.ownId;
+  const select = $('#rarThreadId');
+  const leadSelect = $('#rarLeadThreadId');
+  if (!ownId) {
+    select.innerHTML = '<option value="">Chưa chọn tài khoản</option>';
+    if (leadSelect) leadSelect.innerHTML = '<option value="">Chưa chọn tài khoản</option>';
+    return;
+  }
+  select.innerHTML = '<option value="">Đang tải nhóm...</option>';
+  if (leadSelect) leadSelect.innerHTML = '<option value="">Đang tải nhóm...</option>';
+  if (forceSync) {
+    const sync = await api(`/api/chat/sync-threads/${encodeURIComponent(ownId)}`, { method: 'POST' });
+    if (!sync.ok) toast('Đồng bộ nhóm thất bại: ' + (sync.error || ''), 'err');
+  }
+  const r = await api(`/api/chat/all-groups/${encodeURIComponent(ownId)}`);
+  if (!r.ok) {
+    select.innerHTML = '<option value="">Không tải được nhóm</option>';
+    if (leadSelect) leadSelect.innerHTML = '<option value="">Không tải được nhóm</option>';
+    toast('Không tải được nhóm: ' + (r.error || ''), 'err');
+    return;
+  }
+  rhinoReportState.groups = r.data || [];
+  renderRhinoGroupOptions();
+}
+
+function renderRhinoGroupOptions() {
+  const reportSelect = $('#rarThreadId');
+  const leadSelect = $('#rarLeadThreadId');
+  const cfg = rhinoReportState.config || {};
+  const reportId = cfg.threadId || '';
+  const leadId = cfg.leadNotify?.threadId || '';
+  const groups = rhinoReportState.groups || [];
+  const preferred = groups.find(g => {
+    const name = (g.name || '').toLowerCase();
+    return name.includes('rhino đế vương') || name.includes('bc marketing') || name.includes('marketing/telesale');
+  });
+  const renderOptions = (currentId, emptyLabel) => {
+    const options = groups.map(g => `<option value="${escapeHtml(g.id)}">${escapeHtml(g.name || g.id)}${g.memberCount ? ` · ${g.memberCount} thành viên` : ''}</option>`);
+    if (currentId && !groups.some(g => g.id === currentId)) {
+      options.unshift(`<option value="${escapeHtml(currentId)}">Nhóm đã lưu · ${escapeHtml(currentId)}</option>`);
+    }
+    return `<option value="">${emptyLabel}</option>` + options.join('');
+  };
+  const reportValue = reportId || preferred?.id || '';
+  const leadValue = leadId || reportValue;
+  reportSelect.innerHTML = renderOptions(reportId, 'Chọn nhóm nhận báo cáo');
+  reportSelect.value = reportValue;
+  if (leadSelect) {
+    leadSelect.innerHTML = renderOptions(leadId, 'Chọn nhóm nhận lead');
+    leadSelect.value = leadValue;
+  }
+}
+
+function collectRhinoReportPayload() {
+  return {
+    enabled: $('#rarEnabled').checked ? 1 : 0,
+    ownId: $('#rarOwnId').value || state.ownId || '',
+    threadId: $('#rarThreadId').value || '',
+    threadType: 1,
+    rhinoBaseUrl: ($('#rarBaseUrl').value || 'https://rhino.com.vn').trim(),
+    botToken: ($('#rarBotToken').value || '').trim(),
+    send0900: $('#rarSend0900').value || '09:03',
+    send1140: $('#rarSend1140').value || '11:43',
+    send1720: $('#rarSend1720').value || '17:23',
+    send2150: $('#rarSend2150').value || '22:03',
+    graceMinutes: Math.max(1, Number($('#rarGraceMinutes').value || 30)),
+    includeLink: $('#rarIncludeLink').checked ? 1 : 0,
+    leadNotifyEnabled: $('#rarLeadNotifyEnabled').checked ? 1 : 0,
+    leadNotifyThreadId: $('#rarLeadThreadId')?.value || $('#rarThreadId').value || '',
+  };
+}
+
+async function saveRhinoReportConfig(silent) {
+  const body = collectRhinoReportPayload();
+  if (!body.ownId) return toast('Chưa chọn tài khoản Zalo', 'err');
+  if (!body.threadId) return toast('Chưa chọn nhóm nhận báo cáo', 'err');
+  const r = await api('/api/rhino-report/config', { method: 'POST', body });
+  if (!r.ok) {
+    $('#rarStatus').textContent = 'Lưu thất bại: ' + (r.error || '');
+    $('#rarStatus').className = 'status-line err';
+    toast('Lưu cấu hình thất bại: ' + (r.error || ''), 'err');
+    return false;
+  }
+  rhinoReportState.config = r.data || {};
+  $('#rarBotToken').value = '';
+  renderRhinoReportConfig();
+  renderRhinoGroupOptions();
+  if (!silent) toast('Đã lưu cấu hình gửi báo cáo', 'ok');
+  return true;
+}
+
+async function runRhinoReportAction(kind) {
+  if (!(await saveRhinoReportConfig(true))) return;
+  const frameKey = $('#rarFrameKey').value || 'f1720';
+  const date = $('#rarDate').value || todayInputValue();
+  const preview = $('#rarPreview');
+  preview.textContent = 'Đang xử lý...';
+  const endpoint = kind === 'send-now' ? '/api/rhino-report/send-now' : '/api/rhino-report/test-send';
+  const body = { frameKey, date };
+  if (kind === 'test-send') body.send = 1;
+  if (kind === 'send-now') body.force = 1;
+  const r = await api(endpoint, { method: 'POST', body });
+  if (!r.ok) {
+    preview.textContent = 'Lỗi: ' + (r.error || '');
+    toast('Không gửi được báo cáo: ' + (r.error || ''), 'err');
+    await loadRhinoReportConfig();
+    return;
+  }
+  const text = r.data?.text || (r.data?.skipped ? 'Mốc này đã được gửi trước đó.' : 'Không có nội dung trả về.');
+  preview.textContent = text;
+  if (kind === 'preview') toast('Đã lấy nội dung báo cáo', 'ok');
+  else if (kind === 'test-send') toast('Đã gửi test vào nhóm', 'ok');
+  else toast('Đã gửi và ghi nhận mốc báo cáo', 'ok');
+  await loadRhinoReportConfig();
+}
+
+async function testRhinoLeadNotify() {
+  if (!(await saveRhinoReportConfig(true))) return;
+  const preview = $('#rarPreview');
+  preview.textContent = 'Đang gửi test lead RHINO...';
+  const r = await api('/api/rhino-lead-notify', {
+    method: 'POST',
+    body: {
+      force: true,
+      lead: {
+        name: 'Khách test',
+        phone: '0912345678',
+        source: 'rhino_mobile_sticky',
+        message: 'Khách muốn được tư vấn từ khung mobile',
+        services: ['RHINO Đế Vương'],
+      },
+    },
+  });
+  if (!r.ok) {
+    preview.textContent = 'Lỗi test lead: ' + (r.error || '');
+    toast('Không gửi được test lead: ' + (r.error || ''), 'err');
+    return;
+  }
+  preview.textContent = r.text || 'Đã gửi test lead vào nhóm.';
+  toast('Đã gửi test lead RHINO vào nhóm', 'ok');
+}
+
+function renderRhinoReportLogs() {
+  const wrap = $('#rarLogList');
+  const logs = rhinoReportState.logs || [];
+  if (!logs.length) {
+    wrap.innerHTML = '<div class="empty" style="padding:18px">Chưa có lịch sử gửi.</div>';
+    return;
+  }
+  wrap.innerHTML = logs.map(log => {
+    const frame = RHINO_REPORT_FRAME_LABELS[log.frameKey] || log.frameKey || '';
+    const status = log.status || 'unknown';
+    const time = formatLogTime(log.sentAt || log.lastAttemptAt || log.createdAt);
+    const err = log.error ? `<div class="rar-log-meta">Lỗi: ${escapeHtml(log.error)}</div>` : '';
+    return `<div class="rar-log-item">
+      <div class="rar-log-head">
+        <div class="rar-log-title">${escapeHtml(frame)} · ${escapeHtml(log.reportDate || '')}<span class="rar-log-status ${escapeHtml(status)}">${escapeHtml(status)}</span></div>
+        <div class="rar-log-time">${escapeHtml(time)}</div>
+      </div>
+      <div class="rar-log-meta">Nhóm: ${escapeHtml(log.threadId || '')} · Lần thử: ${escapeHtml(String(log.attemptCount || 1))}</div>
+      ${err}
+    </div>`;
+  }).join('');
+}
+
 const bkState = { friends: [], selected: new Set() };
 
 // ══════════════════════════════════════════════
@@ -4722,10 +5673,6 @@ function bindFanpageHandlers() {
   $('#fpMarkResolvedBtn').onclick = () => setFbConvoStatus('resolved');
   $('#fpAssignBtn').onclick = () => toast('Tính năng "Giao agent" sẽ có khi build multi-user/team', 'info');
   $('#fpLabelBtn').onclick = (e) => openFbConvoLabels(e);
-  $('#fpAiBtn').onclick = () => {
-    if (typeof toggleAiPanel === 'function') toggleAiPanel();
-  };
-  // AI suggest moved to AI panel in header — bỏ button trong composer để giống Zalo
   $('#fpSearchInChatBtn').onclick = () => searchInFbChat();
   $('#fpToggleInfoBtn').onclick = () => $('#fpInfoPanel').classList.toggle('hidden');
   $('#fpAttachBtn').onclick = () => toast('Đính kèm — cần build endpoint upload', 'info');
@@ -4735,12 +5682,6 @@ function bindFanpageHandlers() {
   // Info panel buttons
   $('#fpInfoScheduleBtn').onclick = () => openModal('modalSchedule');
   $('#fpInfoEditLabelsBtn').onclick = (e) => openFbConvoLabels(e);
-  $('#fpInfoClearAiBtn').onclick = () => {
-    if (!fpState.selectedConvoId) return;
-    if (!confirm('Xoá lịch sử AI của hội thoại này?')) return;
-    localStorage.removeItem('fpAiHistory:' + fpState.selectedConvoId);
-    toast('Đã xoá lịch sử AI', 'ok');
-  };
   $('#fpInfoDisconnectBtn').onclick = async () => {
     if (!fpState.selectedPageId) return;
     const p = fpState.pages.find(x => x.pageId === fpState.selectedPageId);
@@ -4749,7 +5690,6 @@ function bindFanpageHandlers() {
     fpState.selectedPageId = null;
     loadFbPages();
   };
-  $('#fpAutoReplyEnabled').onchange = () => toggleFpAutoReply();
   $('#fpSearchConvo').oninput = renderFbConvos;
   // Status filter (Mở/Chờ/Xong) đã bỏ — default 'all' load tất cả
   // Note toggle button (thay cho tabs)
@@ -4981,18 +5921,24 @@ async function quickConnectWithToken() {
   }
 }
 
+// Redirect URI phải khớp domain đang mở UI (zalo. hay ai.) để OAuth callback về đúng nơi
+function fbRedirectUri() { return window.location.origin + '/api/fb/oauth-callback'; }
+
 async function loadFbAppConfig() {
   const r = await api('/api/fb/app-config');
   if (r.ok && r.data && $('#fpAppId') && $('#fpAppSecret')) {
     $('#fpAppId').value = r.data.appId || '';
     if (r.data.appSecretSet) $('#fpAppSecret').placeholder = '✓ Đã có (nhập lại nếu muốn đổi)';
+    if ($('#fpRedirectUri')) $('#fpRedirectUri').value = fbRedirectUri();
+    // Chưa cấu hình xong → tự mở box để admin nhập ngay
+    if ($('#fpAppConfigBox')) $('#fpAppConfigBox').open = !r.data.configured;
   }
 }
 
 async function saveFbAppConfig() {
   const appId = $('#fpAppId').value.trim();
   const appSecret = $('#fpAppSecret').value.trim();
-  const body = { appId };
+  const body = { appId, redirectUri: fbRedirectUri() };
   if (appSecret) body.appSecret = appSecret;
   const r = await api('/api/fb/app-config', { method: 'POST', body });
   if (!r.ok) {
@@ -5211,6 +6157,7 @@ async function loadFbMessages(convoId) {
   box.innerHTML = msgs.map((m, idx) => {
     const isSelf = !!m.isFromPage;
     const klass = m.isNote ? 'note' : (isSelf ? 'self' : '');
+    const attsHtml = renderFbAttachments(m);
     // Full date-time format giống Zalo
     const time = new Date(m.ts).toLocaleString('vi-VN');
     const fromName = m.fromName || (isSelf ? 'Page' : 'Khách');
@@ -5223,7 +6170,7 @@ async function loadFbMessages(convoId) {
     return `<div class="msg-row ${klass}" data-mid="${m.msgId}" data-idx="${idx}">
       <div class="msg-content">
         ${!isSelf && !m.isNote ? `<div class="msg-from">${escapeHtml(fromName)}</div>` : ''}
-        <div class="msg-bubble">${escapeHtml(m.content || '(không có nội dung)')}</div>
+        <div class="msg-bubble">${escapeHtml(m.content || (attsHtml ? '' : '(không có nội dung)'))}${attsHtml}</div>
         <div class="msg-time">${time}${statusIcon}</div>
         ${m.isNote ? '' : `<div class="msg-actions" style="display:flex;gap:4px;margin-top:2px;opacity:0;transition:opacity .15s">
           <button class="icon-btn" data-act="fp-reply" title="Trả lời"><i data-lucide="reply" style="width:14px;height:14px"></i></button>
@@ -5265,6 +6212,32 @@ async function loadFbMessages(convoId) {
   if (window.lucide) window.lucide.createIcons();
   const body = $('#fpChatBody');
   if (body) body.scrollTop = body.scrollHeight;
+}
+
+// Render đính kèm FB — hỗ trợ cả 2 format: webhook [{type, payload:{url}}]
+// và Graph API sync {data:[{image_data/video_data/file_url, name, mime_type}]}
+function renderFbAttachments(m) {
+  if (!m.attachments) return '';
+  let atts;
+  try { atts = JSON.parse(m.attachments); } catch { return ''; }
+  if (atts && !Array.isArray(atts) && Array.isArray(atts.data)) atts = atts.data;
+  if (!Array.isArray(atts) || !atts.length) return '';
+  return atts.map(a => {
+    const url = a.payload?.url || a.image_data?.url || a.image_data?.preview_url || a.video_data?.url || a.file_url || '';
+    if (!url) return '';
+    const type = a.type || (a.image_data ? 'image' : a.video_data ? 'video' : (a.mime_type || '').split('/')[0] || 'file');
+    const safeUrl = escapeHtml(url);
+    if (type === 'image' || type === 'sticker') {
+      return `<a href="${safeUrl}" target="_blank" rel="noopener"><img src="${safeUrl}" loading="lazy" alt="Ảnh đính kèm" style="max-width:220px;max-height:220px;border-radius:8px;display:block;margin-top:4px"></a>`;
+    }
+    if (type === 'video') {
+      return `<video src="${safeUrl}" controls preload="metadata" style="max-width:260px;border-radius:8px;display:block;margin-top:4px"></video>`;
+    }
+    if (type === 'audio') {
+      return `<audio src="${safeUrl}" controls style="display:block;margin-top:4px;max-width:240px"></audio>`;
+    }
+    return `<a href="${safeUrl}" target="_blank" rel="noopener" style="display:inline-block;margin-top:4px">📎 ${escapeHtml(a.name || 'Tệp đính kèm')}</a>`;
+  }).join('');
 }
 
 async function sendFbMessage() {
@@ -5343,39 +6316,13 @@ function cancelFpReply() {
   $('#fpReplyPreview').classList.add('hidden');
 }
 
-// Auto-reply toggle cho conversation Fanpage — lưu vào DB qua API
+// Auto-reply Fanpage đã gỡ khỏi UI; giữ no-op để các luồng cũ gọi không lỗi.
 async function toggleFpAutoReply() {
-  if (!fpState.selectedConvoId) return;
-  const convo = fpState.conversations.find(c => c.id === fpState.selectedConvoId);
-  if (!convo) return;
-  const enabled = $('#fpAutoReplyEnabled').checked;
-  const r = await api('/api/auto-reply/thread', {
-    method: 'POST',
-    body: {
-      ownId: convo.pageId,            // dùng pageId làm ownId cho FB
-      threadId: fpState.selectedConvoId,
-      threadType: 99,                  // 99 = FB conversation
-      enabled,
-      mode: 'ai',
-      delay_min_sec: 3,
-      delay_max_sec: 10,
-      max_per_hour: 30,
-      manual_cooldown_min: 10,
-    },
-  });
-  if (!r.ok) { toast('Lỗi lưu setting: ' + r.error, 'err'); return; }
-  $('#fpAutoReplyStatus').textContent = enabled ? '🟢 Đang bật' : 'Đang tắt';
-  toast(enabled ? '✅ Đã bật AI auto-reply' : 'Đã tắt', 'ok');
+  return;
 }
 
 async function refreshFpAutoReplyState() {
-  if (!fpState.selectedConvoId) return;
-  const convo = fpState.conversations.find(c => c.id === fpState.selectedConvoId);
-  if (!convo) return;
-  const r = await api(`/api/auto-reply/thread/${convo.pageId}/${fpState.selectedConvoId}`);
-  const enabled = !!(r.ok && r.data?.enabled);
-  $('#fpAutoReplyEnabled').checked = enabled;
-  $('#fpAutoReplyStatus').textContent = enabled ? '🟢 Đang bật' : 'Đang tắt';
+  return;
 }
 
 // Emoji catalog với tag tiếng Anh để search
@@ -6279,7 +7226,11 @@ function toggleStSections() {
   // Auto-set default model when switching
   const modelEl = $('#stModel');
   if (p === 'openai' && !modelEl.value.startsWith('gpt')) modelEl.value = 'gpt-5.4-mini';
-  const oauthModels = ['gpt-5.4', 'gpt-5.4-mini', 'gpt-5.3-codex', 'gpt-5.3-codex-spark', 'gpt-5.2-codex'];
+    const oauthModels = [
+      'gpt-5.4-mini',
+      'gpt-5.5',
+      'gpt-5.4-nano',
+    ];
   if (p === 'chatgpt-oauth' && !oauthModels.includes(modelEl.value)) modelEl.value = 'gpt-5.4-mini';
   if ((p === 'anthropic' || p === 'claude-cli') && (modelEl.value.startsWith('gpt') || modelEl.value.startsWith('qwen3:'))) modelEl.value = 'sonnet';
   if (p === 'local' && !modelEl.value.startsWith('qwen3:')) modelEl.value = 'qwen3:4b-q4_K_M';
@@ -6513,6 +7464,10 @@ function exportBkCsv() {
 }
 
 function handleNavAction(action, el) {
+  if (isClientFeatureDisabled(action)) {
+    toast('Tính năng này đã được loại bỏ trong bản Mac/Windows.', 'info');
+    return;
+  }
   if (el && el.classList.contains('nav-item')) {
     document.querySelectorAll('.nav-item.active').forEach(x => x.classList.remove('active'));
     el.classList.add('active');

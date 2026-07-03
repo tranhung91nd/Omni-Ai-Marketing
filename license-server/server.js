@@ -196,8 +196,10 @@ function adminPageHtml() {
     button:disabled { opacity:.55; cursor:not-allowed; }
     .quick { display:flex; flex-wrap:wrap; gap:8px; }
     .quick button { height:36px; padding:0 11px; font-size:14px; }
-    .token { display:flex; gap:8px; min-width:420px; }
+    .tokenWrap { display:grid; gap:6px; min-width:460px; }
+    .token { display:flex; gap:8px; min-width:0; }
     .token input { height:42px; font-size:14px; }
+    .token-note { margin:0; color:var(--muted); font-size:12px; text-align:right; }
     .status { min-height:22px; margin-top:10px; font-weight:700; color:var(--muted); }
     .status.err { color:#b42318; }
     .status.ok { color:#16703a; }
@@ -218,7 +220,7 @@ function adminPageHtml() {
     th { color:var(--muted); font-size:13px; }
     .key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight:800; }
     .muted { color:var(--muted); }
-    @media (max-width: 860px) { header, .grid, .row, .download-links { grid-template-columns:1fr; display:grid; } .token { min-width:0; width:100%; } .downloads-head { display:grid; } }
+    @media (max-width: 860px) { header, .grid, .row, .download-links { grid-template-columns:1fr; display:grid; } .tokenWrap { min-width:0; width:100%; } .token { width:100%; } .token-note { text-align:left; } .downloads-head { display:grid; } }
   </style>
 </head>
 <body>
@@ -228,9 +230,12 @@ function adminPageHtml() {
         <h1>Tạo License</h1>
         <p>Tạo mã kích hoạt cho HC Zalo Agent theo khách hàng, số máy và thời hạn.</p>
       </div>
-      <div class="token">
-        <input id="adminToken" type="password" placeholder="Admin token">
-        <button id="saveTokenBtn">Lưu token</button>
+      <div class="tokenWrap">
+        <div class="token">
+          <input id="adminToken" type="password" placeholder="Admin token">
+          <button id="saveTokenBtn">Lưu token</button>
+        </div>
+        <p class="token-note">Token được lưu lâu dài trên trình duyệt này và tự nạp lại khi mở trang.</p>
       </div>
     </header>
 
@@ -353,6 +358,7 @@ function adminPageHtml() {
     const TOKEN_COOKIE_NAME = 'licenseAdminToken';
     const TOKEN_COOKIE_MAX_AGE = 60 * 60 * 24 * 3650;
     const TOKEN_COOKIE_PATH = API_BASE || '/';
+    const TOKEN_COOKIE_SECURE = location.protocol === 'https:' ? '; Secure' : '';
 
     function getCookie(name) {
       const prefix = name + '=';
@@ -366,11 +372,11 @@ function adminPageHtml() {
       const token = String(value || '').trim();
       if (!token) {
         localStorage.removeItem(TOKEN_STORAGE_KEY);
-        document.cookie = TOKEN_COOKIE_NAME + '=; Max-Age=0; Path=' + TOKEN_COOKIE_PATH + '; SameSite=Lax';
+        document.cookie = TOKEN_COOKIE_NAME + '=; Max-Age=0; Path=' + TOKEN_COOKIE_PATH + '; SameSite=Lax' + TOKEN_COOKIE_SECURE;
         return;
       }
       localStorage.setItem(TOKEN_STORAGE_KEY, token);
-      document.cookie = TOKEN_COOKIE_NAME + '=' + encodeURIComponent(token) + '; Max-Age=' + TOKEN_COOKIE_MAX_AGE + '; Path=' + TOKEN_COOKIE_PATH + '; SameSite=Lax';
+      document.cookie = TOKEN_COOKIE_NAME + '=' + encodeURIComponent(token) + '; Max-Age=' + TOKEN_COOKIE_MAX_AGE + '; Path=' + TOKEN_COOKIE_PATH + '; SameSite=Lax' + TOKEN_COOKIE_SECURE;
     }
 
     function loadSavedAdminToken() {
@@ -487,18 +493,22 @@ function adminPageHtml() {
         setStatus('Đã xóa token đã lưu trên trình duyệt này.', 'ok');
         return;
       }
-      setStatus('Đang kiểm tra token...');
+      saveAdminToken(token);
+      setStatus('Đã lưu token lâu dài. Đang kiểm tra quyền admin...');
       $('#saveTokenBtn').disabled = true;
       try {
         await loadConfig();
-        saveAdminToken(token);
-        setStatus('Đã lưu token vĩnh viễn trên trình duyệt này.', 'ok');
+        setStatus('Token hợp lệ. Lần sau mở trang sẽ tự dùng token đã lưu.', 'ok');
         loadLicenses();
       } catch (e) {
-        setStatus(e.message, 'err');
+        setStatus(e.message + '. Token vẫn được giữ trong ô để anh kiểm tra lại.', 'err');
       } finally {
         $('#saveTokenBtn').disabled = false;
       }
+    });
+
+    tokenInput.addEventListener('blur', () => {
+      if (tokenInput.value.trim()) saveAdminToken(tokenInput.value);
     });
 
     $('#licenseForm').addEventListener('submit', async (event) => {
@@ -550,7 +560,8 @@ function adminPageHtml() {
     });
     loadInstallerLinks();
     if (tokenInput.value.trim()) {
-      loadConfig().catch(() => {});
+      setStatus('Đã nạp token đã lưu trên trình duyệt này.', 'ok');
+      loadConfig().catch((e) => setStatus(e.message, 'err'));
       loadLicenses();
     }
   </script>
